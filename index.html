@@ -145,6 +145,13 @@
                 <p class="text-xs text-purple-200/80">Choisis ton pseudo et ton avatar, puis rejoins la tribu (touche Entrée pour valider).</p>
             </div>
 
+            <!-- Salon hôte interrompu (onglet rechargé par Android ou propre lien ouvert) -->
+            <div id="host-restore-banner" class="hidden bg-teal-500/15 border border-teal-400/40 rounded-2xl p-4 text-center space-y-2 animate-pop">
+                <p class="font-display font-semibold text-teal-200">🔁 Ton salon <span id="host-restore-code">----</span> a été interrompu</p>
+                <p class="text-xs text-purple-200/80">L'onglet a été rechargé (souvent après un long écran éteint). Reprends le salon pour que les joueurs puissent se reconnecter.</p>
+                <button id="btn-host-restore" type="button" class="px-4 py-2 rounded-xl bg-teal-400 text-teal-950 text-sm font-bold hover:bg-teal-300 transition active:scale-95">🔁 Reprendre le salon</button>
+            </div>
+
             <!-- Choix du pseudo & avatar -->
             <div class="space-y-3 bg-black/20 p-4 rounded-2xl border border-white/10">
                 <label class="block text-xs font-semibold uppercase tracking-wider text-purple-200/80">Ton pseudo</label>
@@ -1073,7 +1080,13 @@
                 hostConnections.forEach((c) => { if (c.open) openConns++; });
                 connCountEl.textContent = "📡 " + openConns + " connecté" + (openConns === 1 ? "" : "s");
             }
-            renderInviteQr(state.code);
+            // QR d'invitation uniquement dans un VRAI salon : en lobby fictif, le
+            // QR serait mort (aucun hôte derrière) et risquerait de faire ouvrir
+            // à l'hôte son propre lien ?room=, ce qui détruirait le salon.
+            const inviteBox = document.getElementById("lobby-invite-box");
+            const isRealRoom = state.hostId !== "host_pending";
+            inviteBox.classList.toggle("hidden", !isRealRoom);
+            if (isRealRoom) renderInviteQr(state.code);
             const badge = document.getElementById("lobby-mode-badge");
             badge.textContent = state.isDemo ? "Démo Locale" : (state.hostId === currentUserId ? "Hôte P2P" : "Joueur P2P");
 
@@ -1283,8 +1296,61 @@
             isDemoMode = false;
             currentRoomCode = code;
             roomState = createInitialRoomObject(code, player, false);
+            saveHostSession(code, player);
             initPeerHost(code);
             renderRoom(roomState);
+        }
+
+        // --- Session hôte : survit à un rechargement d'onglet ---------------
+        // Android recycle les onglets en arrière-plan, et ouvrir son propre
+        // lien ?room= recharge la page : sans ça, le peer hôte est détruit et
+        // tous les joueurs se bloquent en « Hôte introuvable ».
+        const HOST_SESSION_KEY = "buzzer_tribu_host";
+        function saveHostSession(code, player) {
+            try {
+                sessionStorage.setItem(HOST_SESSION_KEY, JSON.stringify({ code: code, ts: Date.now(), player: player }));
+            } catch (e) {}
+        }
+        function clearHostSession() {
+            try { sessionStorage.removeItem(HOST_SESSION_KEY); } catch (e) {}
+        }
+        function restoreHostRoom(code, savedPlayer) {
+            // currentUserId est régénéré à chaque chargement de page : on
+            // réutilise le pseudo/avatar sauvegardés mais avec l'id ACTUEL,
+            // sinon l'hôte ne se reconnaît plus comme hôte (hostId !== currentUserId).
+            const fallback = getPlayerInfo();
+            const player = {
+                id: currentUserId,
+                name: (savedPlayer && savedPlayer.name) || fallback.name,
+                avatar: (savedPlayer && savedPlayer.avatar) || fallback.avatar
+            };
+            isDemoMode = false;
+            currentRoomCode = code;
+            roomState = createInitialRoomObject(code, player, false);
+            saveHostSession(code, player);
+            initPeerHost(code);
+            renderRoom(roomState);
+        }
+        function checkHostRestore() {
+            let saved = null;
+            try { saved = JSON.parse(sessionStorage.getItem(HOST_SESSION_KEY) || "null"); } catch (e) {}
+            if (!saved || !saved.code || Date.now() - (saved.ts || 0) > 30 * 60 * 1000) {
+                clearHostSession();
+                return;
+            }
+            const urlCode = new URLSearchParams(window.location.search).get("room");
+            if (urlCode && urlCode.trim().toUpperCase() === saved.code) {
+                // L'hôte a rouvert SON propre lien (ou l'onglet a été restauré
+                // dessus) : on restaure directement le salon, on ne le détruit pas.
+                restoreHostRoom(saved.code, saved.player);
+                showToast("Salon " + saved.code + " restauré ! Les joueurs peuvent reconnecter.", "info");
+                return;
+            }
+            const banner = document.getElementById("host-restore-banner");
+            if (banner) {
+                document.getElementById("host-restore-code").textContent = saved.code;
+                banner.classList.remove("hidden");
+            }
         }
 
         function joinRoom(overrideCode) {
@@ -1320,6 +1386,7 @@
             cleanupPeer();
             stopTimerLoop();
             clearTimeout(advanceTimeout);
+            clearHostSession();
             currentRoomCode = null;
             roomState = null;
             isDemoMode = false;
@@ -1489,6 +1556,15 @@
                 e.currentTarget.textContent = soundEnabled ? "🔊" : "🔇";
             });
             document.getElementById("btn-phone-mode").addEventListener("click", () => applyPhoneOnlyMode(!phoneOnlyMode));
+            document.getElementById("btn-host-restore").addEventListener("click", () => {
+                let saved = null;
+                try { saved = JSON.parse(sessionStorage.getItem(HOST_SESSION_KEY) || "null"); } catch (e) {}
+                if (saved && saved.code) {
+                    document.getElementById("host-restore-banner").classList.add("hidden");
+                    restoreHostRoom(saved.code, saved.player);
+                    showToast("Salon " + saved.code + " repris ! Les joueurs peuvent reconnecter.", "success");
+                }
+            });
             document.getElementById("toggle-hide-shared").addEventListener("change", (e) => applyPhoneOnlyMode(e.target.checked));
             document.getElementById("btn-copy-link").addEventListener("click", () => {
                 const input = document.getElementById("lobby-invite-url");
@@ -1566,6 +1642,15 @@
             }
         });
 
+        // Alerte avant de quitter la page pendant qu'on est hôte : fermer
+        // l'onglet ou ouvrir le lien d'invitation détruit le salon pour tous.
+        window.addEventListener("beforeunload", (e) => {
+            if (roomState && roomState.hostId === currentUserId && !isDemoMode) {
+                e.preventDefault();
+                e.returnValue = "";
+            }
+        });
+
         // Invitation via ?room=XXXX : on pré-remplit le code, mais on laisse
         // le joueur choisir son pseudo/avatar AVANT de rejoindre
         const urlRoom = new URLSearchParams(window.location.search).get("room");
@@ -1579,6 +1664,11 @@
             }
             setTimeout(() => document.getElementById("input-player-name").focus(), 350);
         }
+
+        // Si la page de l'hôte a été rechargée (onglet recyclé par Android, ou
+        // ouverture du propre lien ?room=), on restaure/propose le salon pour
+        // ne pas le détruire silencieusement.
+        checkHostRestore();
     </script>
 </body>
 </html>
