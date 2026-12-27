@@ -576,6 +576,105 @@
         let clientConn = null;
         let broadcastChannel = null;
 
+        // Variables d'état globales de la partie
+        let roomState = null;
+        let currentRoomCode = null;
+        let isDemoMode = false;
+        let selectedAvatar = AVATARS[0];
+        let phoneOnlyMode = false;
+        let timerInterval = null;
+        let advanceTimeout = null;
+        let lastTickSec = null;
+
+        function cleanupPeer() {
+            hostConnections.forEach((conn) => {
+                try { conn.close(); } catch (e) {}
+            });
+            hostConnections.clear();
+            if (clientConn) {
+                try { clientConn.close(); } catch (e) {}
+                clientConn = null;
+            }
+            if (peer) {
+                try { peer.destroy(); } catch (e) {}
+                peer = null;
+            }
+            if (broadcastChannel) {
+                try { broadcastChannel.close(); } catch (e) {}
+                broadcastChannel = null;
+            }
+        }
+
+        function vibratePhone(pattern) {
+            try {
+                if (navigator.vibrate) navigator.vibrate(pattern);
+            } catch (e) {}
+        }
+
+        function getPlayerInfo() {
+            const input = document.getElementById("input-player-name");
+            const rawName = input ? input.value.trim() : "";
+            const name = rawName || ("Joueur " + currentUserId.slice(-3).toUpperCase());
+            return {
+                id: currentUserId,
+                name: name,
+                avatar: selectedAvatar || AVATARS[0]
+            };
+        }
+
+        function createInitialRoomObject(code, hostPlayer, demoFlag) {
+            const players = {};
+            players[hostPlayer.id] = Object.assign({}, hostPlayer, { score: 0, locked: false });
+            if (demoFlag) {
+                players["bot_demo"] = { id: "bot_demo", name: "Bot Renard", avatar: "🦊", score: 0, locked: false };
+            }
+            return {
+                code: code,
+                hostId: demoFlag ? currentUserId : hostPlayer.id,
+                isDemo: !!demoFlag,
+                status: "lobby",
+                players: players,
+                questions: [],
+                qIndex: 0,
+                activeBuzzerId: null,
+                questionEndsAt: null,
+                revealInfo: null,
+                updatedAt: Date.now()
+            };
+        }
+
+        function showView(viewName) {
+            ["home", "lobby", "game", "end"].forEach((name) => {
+                const el = document.getElementById("view-" + name);
+                if (el) el.classList.toggle("hidden", name !== viewName);
+            });
+        }
+
+        function renderRoom(state) {
+            if (!state) {
+                showView("home");
+                return;
+            }
+            if (state.status === "lobby") {
+                showView("lobby");
+                renderLobby(state);
+            } else if (state.status === "playing" || state.status === "reveal") {
+                showView("game");
+                renderGame(state);
+            } else if (state.status === "end") {
+                showView("end");
+                renderEnd(state);
+            }
+        }
+
+        function applyPhoneOnlyMode(enabled) {
+            phoneOnlyMode = !!enabled;
+            document.body.classList.toggle("phone-only-mode", phoneOnlyMode);
+            const checkbox = document.getElementById("toggle-hide-shared");
+            if (checkbox) checkbox.checked = phoneOnlyMode;
+            const label = document.getElementById("phone-mode-label");
+            if (label) label.textContent = phoneOnlyMode ? "Écran masqué" : "Mode Mobile";
+        }
         function setConnectionStatus(label, colorClass = "bg-tribu-gold") {
             const badgeText = document.getElementById("connection-text");
             const dot = document.querySelector("#connection-badge span");
@@ -1043,6 +1142,14 @@
             if (!isDemoMode && roomState.hostId !== currentUserId) {
                 if (clientConn && clientConn.open) clientConn.send({ type: "answer", playerId: pid, text: rawText });
                 if (broadcastChannel) broadcastChannel.postMessage({ type: "answer", senderId: currentUserId, playerId: pid, text: rawText });
+                return;
+            }
+
+            const q = roomState.questions[roomState.qIndex];
+            const ok = q ? isAnswerCorrect(rawText, q) : false;
+            resolveAnswerDecision(pid, ok, false);
+        }
+
         function resolveAnswerDecision(playerId, ok, timedOut = false) {
             if (!roomState || roomState.status !== "playing") return;
             const updatedPlayers = Object.assign({}, roomState.players);
