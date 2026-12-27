@@ -191,6 +191,7 @@
                         <span id="lobby-mode-badge" class="px-3 py-1 rounded-full text-xs font-semibold bg-tribu-teal/20 text-tribu-teal border border-tribu-teal/30">
                             P2P
                         </span>
+                        <span id="lobby-conn-count" class="hidden px-3 py-1 rounded-full text-xs font-semibold bg-white/10 text-purple-100 border border-white/10"></span>
                     </div>
                 </div>
                 <button id="btn-leave-room" class="px-4 py-2 rounded-xl bg-white/10 hover:bg-red-500/30 border border-white/10 text-xs font-semibold transition">
@@ -766,7 +767,7 @@
             hostConnections.forEach((conn) => {
                 if (!conn.open) return;
                 // Une connexion défaillante ne doit pas bloquer l'envoi aux autres
-                try { conn.send(msg); } catch (e) {}
+                try { conn.send(msg); } catch (e) { console.warn("Envoi d'état échoué :", e); }
             });
         }
 
@@ -1055,6 +1056,15 @@
             document.getElementById("lobby-code").textContent = state.code + " · " + APP_VERSION;
             // Tant qu'aucun état n'a été reçu de l'hôte, on affiche un avertissement
             document.getElementById("lobby-waiting").classList.toggle("hidden", state.hostId !== "host_pending");
+            // Côté hôte : nombre de connexions P2P réellement ouvertes (diagnostic)
+            const connCountEl = document.getElementById("lobby-conn-count");
+            const isRealHost = state.hostId === currentUserId && !state.isDemo;
+            connCountEl.classList.toggle("hidden", !isRealHost);
+            if (isRealHost) {
+                let openConns = 0;
+                hostConnections.forEach((c) => { if (c.open) openConns++; });
+                connCountEl.textContent = "📡 " + openConns + " connecté" + (openConns === 1 ? "" : "s");
+            }
             renderInviteQr(state.code);
             const badge = document.getElementById("lobby-mode-badge");
             badge.textContent = state.isDemo ? "Démo Locale" : (state.hostId === currentUserId ? "Hôte P2P" : "Joueur P2P");
