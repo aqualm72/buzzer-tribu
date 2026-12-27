@@ -1285,6 +1285,12 @@
                 showToast("Entre un code de salon à 4 caractères.", "error");
                 return;
             }
+            // Rejoindre SON propre salon détruirait le peer hôte : les autres joueurs
+            // ne pourraient plus du tout se connecter. On bloque donc.
+            if (roomState && roomState.code === code && roomState.hostId === currentUserId) {
+                showToast("Tu es déjà l'hôte de ce salon ! Reste sur cet écran et laisse les autres scanner le QR.", "info");
+                return;
+            }
             const player = getPlayerInfo();
             isDemoMode = false;
             currentRoomCode = code;
