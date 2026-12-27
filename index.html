@@ -139,6 +139,12 @@
                 <p class="text-sm text-purple-200/80">Chaque joueur voit la question sur son smartphone. Celui qui buzze a <strong>10 secondes</strong> pour taper la réponse !</p>
             </div>
 
+            <!-- Invitation via ?room=XXXX : on laisse choisir son pseudo AVANT de rejoindre -->
+            <div id="invite-banner" class="hidden bg-tribu-gold/15 border border-tribu-gold/40 rounded-2xl p-4 text-center space-y-1 animate-pop">
+                <p class="font-display font-semibold text-tribu-gold">📩 Invitation au salon <span id="invite-banner-code">----</span></p>
+                <p class="text-xs text-purple-200/80">Choisis ton pseudo et ton avatar, puis rejoins la tribu (touche Entrée pour valider).</p>
+            </div>
+
             <!-- Choix du pseudo & avatar -->
             <div class="space-y-3 bg-black/20 p-4 rounded-2xl border border-white/10">
                 <label class="block text-xs font-semibold uppercase tracking-wider text-purple-200/80">Ton pseudo</label>
@@ -585,8 +591,43 @@
         let timerInterval = null;
         let advanceTimeout = null;
         let lastTickSec = null;
+        // Effets diffusés aux joueurs (dé-doublonnage + cycle de vie réseau client)
+        let lastPlayedFxTs = null;
+        let clientSession = 0;
+        let clientRetryTimer = null;
+        let shuttingDown = false;
+
+        // ---------------------------------------------------------
+        // Effets sonores/visuels diffusés par l'hôte vers les clients
+        // ---------------------------------------------------------
+        function makeFx(type, by = null) {
+            return { type: type, by: by, ts: Date.now() + "-" + Math.random().toString(36).slice(2, 7) };
+        }
+
+        function playFx(fx) {
+            if (!fx || !fx.ts || fx.ts === lastPlayedFxTs) return;
+            lastPlayedFxTs = fx.ts;
+            if (fx.type === "buzz") {
+                SFX.buzz();
+                // Le téléphone qui a buzzé a déjà vibré localement
+                if (fx.by !== currentUserId) vibratePhone([40, 30, 60]);
+            } else if (fx.type === "correct") {
+                SFX.correct();
+                vibratePhone([80, 50, 120]);
+                launchConfetti();
+            } else if (fx.type === "wrong") {
+                SFX.wrong();
+                vibratePhone([150, 60, 150]);
+            } else if (fx.type === "end") {
+                SFX.correct();
+                launchConfetti();
+            }
+        }
 
         function cleanupPeer() {
+            shuttingDown = true;
+            clientSession++;
+            if (clientRetryTimer) { clearTimeout(clientRetryTimer); clientRetryTimer = null; }
             hostConnections.forEach((conn) => {
                 try { conn.close(); } catch (e) {}
             });
@@ -690,6 +731,7 @@
                 const msg = ev.data;
                 if (!msg || msg.senderId === currentUserId) return;
                 if (msg.type === "state" && roomState && roomState.hostId !== currentUserId) {
+                    playFx(msg.fx);
                     roomState = msg.state;
                     renderRoom(roomState);
                 } else if (msg.type === "join" && roomState && roomState.hostId === currentUserId) {
@@ -698,26 +740,54 @@
                     players[msg.player.id] = Object.assign({}, msg.player, { score: existingScore, locked: false });
                     broadcastRoomState(Object.assign({}, roomState, { players: players }));
                 } else if (msg.type === "buzz" && roomState && roomState.hostId === currentUserId) {
-                    buzz(msg.playerId);
+                    buzz(msg.senderId);
                 } else if (msg.type === "answer" && roomState && roomState.hostId === currentUserId) {
-                    submitAnswer(msg.text, msg.playerId);
+                    submitAnswer(msg.text, msg.senderId);
                 }
             };
         }
 
-        function broadcastRoomState(nextState) {
+        function broadcastRoomState(nextState, fx = null) {
             roomState = Object.assign({}, nextState, { updatedAt: Date.now() });
             renderRoom(roomState);
+            const msg = { type: "state", state: roomState };
+            if (fx) msg.fx = fx;
             if (broadcastChannel) {
-                broadcastChannel.postMessage({ type: "state", senderId: currentUserId, state: roomState });
+                broadcastChannel.postMessage(Object.assign({ senderId: currentUserId }, msg));
             }
             hostConnections.forEach((conn) => {
-                if (conn.open) conn.send({ type: "state", state: roomState });
+                if (conn.open) conn.send(msg);
             });
+        }
+
+        function removePlayerFromRoom(playerId) {
+            if (shuttingDown || !roomState || !roomState.players || !roomState.players[playerId]) return;
+            const name = roomState.players[playerId].name;
+            const players = Object.assign({}, roomState.players);
+            delete players[playerId];
+            showToast(name + " a quitté la partie.", "info");
+            const next = Object.assign({}, roomState, { players: players });
+            if (roomState.status === "playing") {
+                // Si c'était lui qui avait le buzzer, on le libère
+                if (roomState.activeBuzzerId === playerId) {
+                    next.activeBuzzerId = null;
+                    next.questionEndsAt = null;
+                }
+                const remaining = Object.values(players);
+                if (remaining.length > 0 && remaining.every(p => p.locked)) {
+                    next.status = "reveal";
+                    next.revealInfo = { correct: false, reason: "all_locked" };
+                    broadcastRoomState(next);
+                    scheduleNextQuestion();
+                    return;
+                }
+            }
+            broadcastRoomState(next);
         }
 
         function initPeerHost(code) {
             cleanupPeer();
+            shuttingDown = false;
             setupBroadcastFallback(code);
             if (typeof Peer === "undefined") {
                 setConnectionStatus("Local / Onglets", "bg-tribu-gold");
@@ -744,21 +814,25 @@
                     conn.on("data", (msg) => {
                         if (!msg || !roomState) return;
                         if (msg.type === "join" && msg.player) {
+                            conn.playerId = msg.player.id;
                             const players = Object.assign({}, roomState.players || {});
                             const existingScore = (players[msg.player.id] && players[msg.player.id].score) || 0;
                             players[msg.player.id] = Object.assign({}, msg.player, { score: existingScore, locked: false });
                             showToast(msg.player.name + " a rejoint la partie !", "success");
                             broadcastRoomState(Object.assign({}, roomState, { players: players }));
                         } else if (msg.type === "buzz") {
-                            buzz(msg.playerId);
+                            if (conn.playerId) buzz(conn.playerId);
                         } else if (msg.type === "answer") {
-                            submitAnswer(msg.text, msg.playerId);
+                            if (conn.playerId) submitAnswer(msg.text, conn.playerId);
                         }
                     });
                     conn.on("open", () => {
                         if (roomState) conn.send({ type: "state", state: roomState });
                     });
-                    conn.on("close", () => hostConnections.delete(conn.peer));
+                    conn.on("close", () => {
+                        hostConnections.delete(conn.peer);
+                        if (conn.playerId) removePlayerFromRoom(conn.playerId);
+                    });
                 });
                 peer.on("error", (err) => {
                     if (err && err.type === "unavailable-id") {
@@ -775,6 +849,8 @@
 
         function initPeerClient(code, player) {
             cleanupPeer();
+            const session = clientSession;
+            const isStale = () => session !== clientSession;
             setupBroadcastFallback(code);
             if (broadcastChannel) {
                 broadcastChannel.postMessage({ type: "join", senderId: currentUserId, player: player });
@@ -788,6 +864,89 @@
                 let attempts = 0;
                 const maxAttempts = 6;
                 let connected = false;
+                let failed = false;
+                let finalTimer = null;
+                const pendingConns = new Set();
+
+                const closeQuietly = (c) => { try { c.close(); } catch (e) {} };
+
+                const fail = () => {
+                    if (failed || isStale() || connected) return;
+                    failed = true;
+                    setConnectionStatus("Hôte introuvable", "bg-red-400");
+                    showToast("Impossible de joindre l'hôte. Vérifie le code ou passe en Wi-Fi.", "error");
+                };
+
+                // Une seule prochaine tentative planifiée à la fois (pas d'emballement)
+                const scheduleAttempt = (delay) => {
+                    if (isStale() || connected || failed || clientRetryTimer) return;
+                    clientRetryTimer = setTimeout(() => {
+                        clientRetryTimer = null;
+                        attemptConnect();
+                    }, delay);
+                };
+
+                const attemptConnect = () => {
+                    if (isStale() || connected || failed) return;
+                    if (!peer || peer.destroyed) { fail(); return; }
+                    if (attempts >= maxAttempts) {
+                        // Toutes les tentatives sont lancées : on laisse un dernier
+                        // délai à celles qui sont encore en course pour aboutir
+                        if (pendingConns.size === 0) { fail(); return; }
+                        if (!finalTimer) {
+                            finalTimer = setTimeout(() => { if (!isStale()) fail(); }, 12000);
+                        }
+                        return;
+                    }
+                    attempts++;
+                    setConnectionStatus("Connexion (" + attempts + "/" + maxAttempts + ")...", "bg-tribu-gold");
+                    const conn = peer.connect(targetHostId, { reliable: true });
+                    pendingConns.add(conn);
+
+                    // Une tentative ratée ne tue pas la précédente : elle peut encore
+                    // aboutir (ICE lent). C'est la première ouverte qui gagne.
+                    conn.on("open", () => {
+                        if (isStale() || (connected && clientConn !== conn)) {
+                            pendingConns.delete(conn);
+                            closeQuietly(conn);
+                            return;
+                        }
+                        connected = true;
+                        clientConn = conn;
+                        const others = Array.from(pendingConns).filter(c => c !== conn);
+                        pendingConns.clear();
+                        others.forEach(closeQuietly);
+                        setConnectionStatus("Connecté !", "bg-tribu-teal");
+                        showToast("Connecté au salon " + code + " !", "success");
+                        conn.send({ type: "join", player: player });
+                    });
+                    conn.on("data", (msg) => {
+                        if (isStale()) return;
+                        if (msg && msg.type === "state" && msg.state) {
+                            playFx(msg.fx);
+                            roomState = msg.state;
+                            renderRoom(roomState);
+                        }
+                    });
+                    conn.on("close", () => {
+                        pendingConns.delete(conn);
+                        if (isStale()) return;
+                        if (clientConn === conn) {
+                            connected = false;
+                            clientConn = null;
+                            setConnectionStatus("Déconnecté", "bg-red-400");
+                        } else if (!connected) {
+                            scheduleAttempt(2000);
+                        }
+                    });
+                    conn.on("error", () => {
+                        pendingConns.delete(conn);
+                        if (isStale()) return;
+                        if (!connected) scheduleAttempt(2000);
+                    });
+
+                    scheduleAttempt(4000);
+                };
 
                 peer = new Peer(undefined, {
                     debug: 0,
@@ -800,48 +959,11 @@
                     }
                 });
 
-                const attemptConnect = () => {
-                    if (connected || !peer || peer.destroyed) return;
-                    attempts++;
-                    setConnectionStatus("Connexion (" + attempts + "/" + maxAttempts + ")...", "bg-tribu-gold");
-                    const conn = peer.connect(targetHostId, { reliable: true });
-                    clientConn = conn;
-
-                    conn.on("open", () => {
-                        connected = true;
-                        setConnectionStatus("Connecté !", "bg-tribu-teal");
-                        showToast("Connecté au salon " + code + " !", "success");
-                        conn.send({ type: "join", player: player });
-                    });
-                    conn.on("data", (msg) => {
-                        if (msg && msg.type === "state" && msg.state) {
-                            roomState = msg.state;
-                            renderRoom(roomState);
-                        }
-                    });
-                    conn.on("close", () => {
-                        if (connected) setConnectionStatus("Déconnecté", "bg-red-400");
-                    });
-                    conn.on("error", () => {
-                        if (!connected && attempts < maxAttempts) {
-                            setTimeout(attemptConnect, 2000);
-                        } else if (!connected) {
-                            setConnectionStatus("Hôte introuvable", "bg-red-400");
-                            showToast("Impossible de joindre l'hôte. Vérifie le code ou passe en Wi-Fi.", "error");
-                        }
-                    });
-
-                    setTimeout(() => {
-                        if (!connected && attempts < maxAttempts) {
-                            attemptConnect();
-                        }
-                    }, 2500);
-                };
-
-                peer.on("open", attemptConnect);
+                peer.on("open", () => { if (!isStale()) attemptConnect(); });
                 peer.on("error", (err) => {
-                    if (err && err.type === "peer-unavailable" && attempts < maxAttempts && !connected) {
-                        setTimeout(attemptConnect, 2000);
+                    if (isStale()) return;
+                    if (err && err.type === "peer-unavailable") {
+                        scheduleAttempt(2000);
                     } else if (!connected) {
                         setConnectionStatus("Secours Local", "bg-tribu-gold");
                     }
@@ -1064,8 +1186,9 @@
                 if (!roomState || (roomState.hostId !== currentUserId && !isDemoMode)) return;
                 const nextIdx = roomState.qIndex + 1;
                 if (nextIdx >= roomState.questions.length) {
-                    broadcastRoomState(Object.assign({}, roomState, { status: "end", activeBuzzerId: null }));
-                    launchConfetti();
+                    const fx = makeFx("end");
+                    playFx(fx);
+                    broadcastRoomState(Object.assign({}, roomState, { status: "end", activeBuzzerId: null }), fx);
                 } else {
                     const resetPlayers = {};
                     Object.keys(roomState.players).forEach(id => {
@@ -1141,6 +1264,9 @@
             let pool = cat === "ALL" ? QUESTIONS_BANK : QUESTIONS_BANK.filter(q => q.cat === cat);
             if (pool.length < 3) pool = QUESTIONS_BANK;
             const selected = shuffle(pool).slice(0, Math.min(count, pool.length));
+            if (selected.length < count) {
+                showToast("⚠️ " + cat + " : seulement " + selected.length + " questions disponibles — partie raccourcie !", "info");
+            }
 
             const resetPlayers = {};
             Object.keys(roomState.players || {}).forEach(id => {
@@ -1174,12 +1300,13 @@
             const player = roomState.players[pid];
             if (!player || player.locked) return;
 
-            SFX.buzz();
-            vibratePhone([50, 30, 70]);
+            if (pid === currentUserId) vibratePhone([50, 30, 70]);
+            const fx = makeFx("buzz", pid);
+            playFx(fx);
             broadcastRoomState(Object.assign({}, roomState, {
                 activeBuzzerId: pid,
                 questionEndsAt: Date.now() + QUESTION_DURATION * 1000
-            }));
+            }), fx);
 
             if (isDemoMode && pid === "bot_demo") {
                 setTimeout(() => {
@@ -1211,9 +1338,8 @@
             const updatedPlayers = Object.assign({}, roomState.players);
 
             if (ok) {
-                SFX.correct();
-                vibratePhone([80, 50, 120]);
-                launchConfetti();
+                const fx = makeFx("correct", playerId);
+                playFx(fx);
                 updatedPlayers[playerId] = Object.assign({}, updatedPlayers[playerId], {
                     score: (updatedPlayers[playerId].score || 0) + 1
                 });
@@ -1223,11 +1349,11 @@
                     questionEndsAt: null,
                     status: "reveal",
                     revealInfo: { correct: true, winnerName: updatedPlayers[playerId].name }
-                }));
+                }), fx);
                 scheduleNextQuestion();
             } else {
-                SFX.wrong();
-                vibratePhone([150, 60, 150]);
+                const fx = makeFx("wrong", playerId);
+                playFx(fx);
                 updatedPlayers[playerId] = Object.assign({}, updatedPlayers[playerId], { locked: true });
                 const allLocked = Object.values(updatedPlayers).every(p => p.locked);
 
@@ -1250,14 +1376,14 @@
                         questionEndsAt: null,
                         status: "reveal",
                         revealInfo: { correct: false, reason: "all_locked" }
-                    }));
+                    }), fx);
                     scheduleNextQuestion();
                 } else {
                     broadcastRoomState(Object.assign({}, roomState, {
                         players: updatedPlayers,
                         activeBuzzerId: null,
                         questionEndsAt: null
-                    }));
+                    }), fx);
                 }
             }
         }
@@ -1297,6 +1423,15 @@
 
             document.getElementById("btn-create-room").addEventListener("click", createRoom);
             document.getElementById("btn-join-room").addEventListener("click", () => joinRoom());
+            document.getElementById("input-room-code").addEventListener("keydown", (e) => {
+                if (e.key === "Enter") { e.preventDefault(); joinRoom(); }
+            });
+            document.getElementById("input-player-name").addEventListener("keydown", (e) => {
+                if (e.key !== "Enter") return;
+                e.preventDefault();
+                const code = (document.getElementById("input-room-code").value || "").trim();
+                if (code.length === 4) joinRoom(code);
+            });
             document.getElementById("btn-demo-mode").addEventListener("click", startDemoMode);
             document.getElementById("btn-leave-room").addEventListener("click", leaveRoom);
             document.getElementById("btn-start-game").addEventListener("click", startGame);
@@ -1335,12 +1470,18 @@
 
         initUI();
 
-        // Rejoindre automatiquement via ?room=XXXX
+        // Invitation via ?room=XXXX : on pré-remplit le code, mais on laisse
+        // le joueur choisir son pseudo/avatar AVANT de rejoindre
         const urlRoom = new URLSearchParams(window.location.search).get("room");
         if (urlRoom && /^[A-Z0-9]{4}$/i.test(urlRoom.trim())) {
             const code = urlRoom.trim().toUpperCase();
             document.getElementById("input-room-code").value = code;
-            setTimeout(() => joinRoom(code), 350);
+            const banner = document.getElementById("invite-banner");
+            if (banner) {
+                document.getElementById("invite-banner-code").textContent = code;
+                banner.classList.remove("hidden");
+            }
+            setTimeout(() => document.getElementById("input-player-name").focus(), 350);
         }
     </script>
 </body>
