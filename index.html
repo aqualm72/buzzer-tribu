@@ -724,17 +724,21 @@
                 return;
             }
             try {
-                const peerId = "buzzer-tribu-" + code;
+                const peerId = "buzzer-tribu-" + String(code).toLowerCase();
                 peer = new Peer(peerId, {
                     debug: 0,
                     config: {
                         iceServers: [
                             { urls: "stun:stun.l.google.com:19302" },
+                            { urls: "stun:stun1.l.google.com:19302" },
                             { urls: "stun:global.stun.twilio.com:3478" }
                         ]
                     }
                 });
-                peer.on("open", () => setConnectionStatus("P2P Actif", "bg-tribu-teal"));
+                peer.on("open", () => {
+                    setConnectionStatus("P2P Actif (" + code + ")", "bg-tribu-teal");
+                    showToast("Salon " + code + " prêt ! Les joueurs peuvent rejoindre.", "success");
+                });
                 peer.on("connection", (conn) => {
                     hostConnections.set(conn.peer, conn);
                     conn.on("data", (msg) => {
@@ -743,6 +747,7 @@
                             const players = Object.assign({}, roomState.players || {});
                             const existingScore = (players[msg.player.id] && players[msg.player.id].score) || 0;
                             players[msg.player.id] = Object.assign({}, msg.player, { score: existingScore, locked: false });
+                            showToast(msg.player.name + " a rejoint la partie !", "success");
                             broadcastRoomState(Object.assign({}, roomState, { players: players }));
                         } else if (msg.type === "buzz") {
                             buzz(msg.playerId);
@@ -755,8 +760,91 @@
                     });
                     conn.on("close", () => hostConnections.delete(conn.peer));
                 });
-                peer.on("error", () => {
-                    setConnectionStatus("Secours Local", "bg-tribu-gold");
+                peer.on("error", (err) => {
+                    if (err && err.type === "unavailable-id") {
+                        setConnectionStatus("Code déjà pris", "bg-red-400");
+                        showToast("Ce code de salon est déjà utilisé, crée un nouveau salon.", "error");
+                    } else {
+                        setConnectionStatus("Secours Local", "bg-tribu-gold");
+                    }
+                });
+            } catch (e) {
+                setConnectionStatus("Secours Local", "bg-tribu-gold");
+            }
+        }
+
+        function initPeerClient(code, player) {
+            cleanupPeer();
+            setupBroadcastFallback(code);
+            if (broadcastChannel) {
+                broadcastChannel.postMessage({ type: "join", senderId: currentUserId, player: player });
+            }
+            if (typeof Peer === "undefined") {
+                setConnectionStatus("Secours Local", "bg-tribu-gold");
+                return;
+            }
+            try {
+                const targetHostId = "buzzer-tribu-" + String(code).toLowerCase();
+                let attempts = 0;
+                const maxAttempts = 6;
+                let connected = false;
+
+                peer = new Peer(undefined, {
+                    debug: 0,
+                    config: {
+                        iceServers: [
+                            { urls: "stun:stun.l.google.com:19302" },
+                            { urls: "stun:stun1.l.google.com:19302" },
+                            { urls: "stun:global.stun.twilio.com:3478" }
+                        ]
+                    }
+                });
+
+                const attemptConnect = () => {
+                    if (connected || !peer || peer.destroyed) return;
+                    attempts++;
+                    setConnectionStatus("Connexion (" + attempts + "/" + maxAttempts + ")...", "bg-tribu-gold");
+                    const conn = peer.connect(targetHostId, { reliable: true });
+                    clientConn = conn;
+
+                    conn.on("open", () => {
+                        connected = true;
+                        setConnectionStatus("Connecté !", "bg-tribu-teal");
+                        showToast("Connecté au salon " + code + " !", "success");
+                        conn.send({ type: "join", player: player });
+                    });
+                    conn.on("data", (msg) => {
+                        if (msg && msg.type === "state" && msg.state) {
+                            roomState = msg.state;
+                            renderRoom(roomState);
+                        }
+                    });
+                    conn.on("close", () => {
+                        if (connected) setConnectionStatus("Déconnecté", "bg-red-400");
+                    });
+                    conn.on("error", () => {
+                        if (!connected && attempts < maxAttempts) {
+                            setTimeout(attemptConnect, 2000);
+                        } else if (!connected) {
+                            setConnectionStatus("Hôte introuvable", "bg-red-400");
+                            showToast("Impossible de joindre l'hôte. Vérifie le code ou passe en Wi-Fi.", "error");
+                        }
+                    });
+
+                    setTimeout(() => {
+                        if (!connected && attempts < maxAttempts) {
+                            attemptConnect();
+                        }
+                    }, 2500);
+                };
+
+                peer.on("open", attemptConnect);
+                peer.on("error", (err) => {
+                    if (err && err.type === "peer-unavailable" && attempts < maxAttempts && !connected) {
+                        setTimeout(attemptConnect, 2000);
+                    } else if (!connected) {
+                        setConnectionStatus("Secours Local", "bg-tribu-gold");
+                    }
                 });
             } catch (e) {
                 setConnectionStatus("Secours Local", "bg-tribu-gold");
