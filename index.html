@@ -586,6 +586,9 @@
         let roomState = null;
         let currentRoomCode = null;
         let isDemoMode = false;
+        // Marqueur de version affiché à l'écran : permet de vérifier en un coup d'œil
+        // que tous les téléphones tournent bien la dernière version déployée.
+        const APP_VERSION = "v4";
         let selectedAvatar = AVATARS[0];
         let phoneOnlyMode = false;
         let timerInterval = null;
@@ -756,7 +759,9 @@
                 broadcastChannel.postMessage(Object.assign({ senderId: currentUserId }, msg));
             }
             hostConnections.forEach((conn) => {
-                if (conn.open) conn.send(msg);
+                if (!conn.open) return;
+                // Une connexion défaillante ne doit pas bloquer l'envoi aux autres
+                try { conn.send(msg); } catch (e) {}
             });
         }
 
@@ -810,9 +815,27 @@
                         ]
                     }
                 });
+                let salonAnnonce = false;
                 peer.on("open", () => {
                     setConnectionStatus("P2P Actif (" + code + ")", "bg-tribu-teal");
-                    showToast("Salon " + code + " prêt ! Les joueurs peuvent rejoindre.", "success");
+                    if (!salonAnnonce) {
+                        salonAnnonce = true;
+                        showToast("Salon " + code + " prêt ! Les joueurs peuvent rejoindre.", "success");
+                    }
+                });
+                // Si le smartphone hôte se met en veille ou change de réseau (WiFi → 4G),
+                // la connexion au serveur de signalisation tombe : sans reconnexion, plus
+                // aucun joueur ne peut rejoindre alors que le badge affiche « P2P Actif ».
+                const hostPeer = peer;
+                hostPeer.on("disconnected", () => {
+                    if (hostPeer.destroyed) return;
+                    setConnectionStatus("Reconnexion…", "bg-tribu-gold");
+                    const retryReconnect = () => {
+                        if (hostPeer.destroyed || !hostPeer.disconnected) return;
+                        try { hostPeer.reconnect(); } catch (e) {}
+                        setTimeout(retryReconnect, 4000);
+                    };
+                    setTimeout(retryReconnect, 2000);
                 });
                 peer.on("connection", (conn) => {
                     hostConnections.add(conn);
@@ -978,6 +1001,19 @@
                         setConnectionStatus("Secours Local", "bg-tribu-gold");
                     }
                 });
+                // Reconnexion au serveur de signalisation si le réseau du joueur coupe
+                // (nécessaire pour (re)lancer une tentative de connexion au salon)
+                const clientPeer = peer;
+                clientPeer.on("disconnected", () => {
+                    if (clientPeer.destroyed || isStale()) return;
+                    if (!connected) setConnectionStatus("Reconnexion…", "bg-tribu-gold");
+                    const retryReconnect = () => {
+                        if (clientPeer.destroyed || isStale() || !clientPeer.disconnected) return;
+                        try { clientPeer.reconnect(); } catch (e) {}
+                        setTimeout(retryReconnect, 4000);
+                    };
+                    setTimeout(retryReconnect, 2000);
+                });
             } catch (e) {
                 setConnectionStatus("Secours Local", "bg-tribu-gold");
             }
@@ -1011,7 +1047,7 @@
         }
 
         function renderLobby(state) {
-            document.getElementById("lobby-code").textContent = state.code;
+            document.getElementById("lobby-code").textContent = state.code + " · " + APP_VERSION;
             renderInviteQr(state.code);
             const badge = document.getElementById("lobby-mode-badge");
             badge.textContent = state.isDemo ? "Démo Locale" : (state.hostId === currentUserId ? "Hôte P2P" : "Joueur P2P");
@@ -1479,6 +1515,17 @@
         }
 
         initUI();
+        document.getElementById("connection-text").textContent = "Prêt · " + APP_VERSION;
+
+        // Au réveil du téléphone (écran qui se rallume, retour d'une autre application) :
+        // on réenregistre le peer auprès du serveur de signalisation dès que possible,
+        // pour que les joueurs puissent (re)joindre le salon.
+        document.addEventListener("visibilitychange", () => {
+            if (document.visibilityState !== "visible") return;
+            if (peer && !peer.destroyed && peer.disconnected) {
+                try { peer.reconnect(); } catch (e) {}
+            }
+        });
 
         // Invitation via ?room=XXXX : on pré-remplit le code, mais on laisse
         // le joueur choisir son pseudo/avatar AVANT de rejoindre
