@@ -813,10 +813,15 @@
         // Horodatage du dernier toast « code déjà pris » (évite le spam quand la
         // reprise automatique du peer hôte retente toutes les quelques secondes)
         let hostUnavailableToastAt = 0;
+        // Nombre d'offres de connexion REÇUES par l'hôte (même non ouvertes) :
+        // « 📡 0/3 » = le broker route mais le WebRTC échoue ; « 0/0 » = les
+        // offres n'arrivent jamais (page hôte figée ou périmée).
+        let hostConnAttempts = 0;
 
         function initPeerHost(code) {
             cleanupPeer();
             shuttingDown = false;
+            hostConnAttempts = 0;
             setupBroadcastFallback(code);
             if (typeof Peer === "undefined") {
                 setConnectionStatus("Local / Onglets", "bg-tribu-gold");
@@ -836,7 +841,12 @@
                             { urls: "stun:stun.cloudflare.com:3478" },
                             { urls: "turn:openrelay.metered.ca:80", username: "openrelayproject", credential: "openrelayproject" },
                             { urls: "turn:openrelay.metered.ca:443", username: "openrelayproject", credential: "openrelayproject" },
-                            { urls: "turns:openrelay.metered.ca:443?transport=tcp", username: "openrelayproject", credential: "openrelayproject" }
+                            { urls: "turns:openrelay.metered.ca:443?transport=tcp", username: "openrelayproject", credential: "openrelayproject" },
+                            // Secours : openrelay.metered.ca résout parfois en IP
+                            // morte (192.0.2.1) — l'hôte alternatif répond sur 80/443
+                            { urls: "turn:openrelayproject.org:80", username: "openrelayproject", credential: "openrelayproject" },
+                            { urls: "turn:openrelayproject.org:443?transport=tcp", username: "openrelayproject", credential: "openrelayproject" },
+                            { urls: "turns:openrelayproject.org:443", username: "openrelayproject", credential: "openrelayproject" }
                         ]
                     }
                 });
@@ -865,7 +875,11 @@
                     setTimeout(retryReconnect, 2000);
                 });
                 peer.on("connection", (conn) => {
+                    hostConnAttempts++;
                     hostConnections.add(conn);
+                    // Rafraîchit le badge 📡 immédiatement (sinon il n'apparaîtrait
+                    // qu'au prochain envoi d'état, jamais venu sans joueur connecté)
+                    if (roomState && roomState.status === "lobby") renderRoom(roomState);
                     conn.on("data", (msg) => {
                         if (!msg || !roomState) return;
                         if (msg.type === "join" && msg.player) {
@@ -944,6 +958,8 @@
                 let connected = false;
                 let failed = false;
                 let finalTimer = null;
+                let sawPeerUnavailable = false;
+                let lastIceState = "";
                 const pendingConns = new Set();
 
                 const closeQuietly = (c) => { try { c.close(); } catch (e) {} };
@@ -953,10 +969,20 @@
                 const fail = () => {
                     if (failed || isStale() || connected) return;
                     failed = true;
-                    setConnectionStatus("Hôte introuvable", "bg-red-400");
-                    if (!failToastShown) {
-                        failToastShown = true;
-                        showToast("Hôte introuvable pour l'instant — nouvelles tentatives automatiques en cours.", "error");
+                    // Diagnostic précis : « Hôte introuvable » (broker ne connaît
+                    // pas le salon) vs « P2P bloqué » (ICE/WebRTC en échec)
+                    if (lastIceState === "failed") {
+                        setConnectionStatus("P2P bloqué (pare-feu/réseau)", "bg-red-400");
+                        if (!failToastShown) {
+                            failToastShown = true;
+                            showToast("Connexion directe impossible (WebRTC bloqué) — nouvelles tentatives automatiques en cours.", "error");
+                        }
+                    } else {
+                        setConnectionStatus("Hôte introuvable", "bg-red-400");
+                        if (!failToastShown) {
+                            failToastShown = true;
+                            showToast("Hôte introuvable pour l'instant — nouvelles tentatives automatiques en cours.", "error");
+                        }
                     }
                     // On n'abandonne JAMAIS définitivement : l'hôte peut être
                     // arrivé en retard ou son écran s'est rallumé entre-temps.
@@ -999,9 +1025,31 @@
                         return;
                     }
                     attempts++;
-                    setConnectionStatus("Connexion (" + attempts + "/" + maxAttempts + ")...", "bg-tribu-gold");
+                    setConnectionStatus(
+                        "Connexion (" + attempts + "/" + maxAttempts + ")..." +
+                        (lastIceState === "failed" ? " · ICE bloqué" : ""),
+                        "bg-tribu-gold"
+                    );
                     const conn = peer.connect(targetHostId, { reliable: true });
                     pendingConns.add(conn);
+
+                    // Suivi de l'état ICE : distingue « offre jamais routée » de
+                    // « WebRTC échoue entre les deux téléphones ».
+                    try {
+                        const pc = conn.peerConnection;
+                        if (pc && pc.addEventListener) {
+                            pc.addEventListener("iceconnectionstatechange", () => {
+                                if (isStale() || connected) return;
+                                lastIceState = pc.iceConnectionState;
+                                if (lastIceState === "failed") {
+                                    setConnectionStatus(
+                                        "Connexion (" + attempts + "/" + maxAttempts + ")… · ICE bloqué",
+                                        "bg-red-400"
+                                    );
+                                }
+                            });
+                        }
+                    } catch (e) {}
 
                     // Une tentative ratée ne tue pas la précédente : elle peut encore
                     // aboutir (ICE lent). C'est la première ouverte qui gagne.
@@ -1060,7 +1108,12 @@
                             { urls: "stun:stun.cloudflare.com:3478" },
                             { urls: "turn:openrelay.metered.ca:80", username: "openrelayproject", credential: "openrelayproject" },
                             { urls: "turn:openrelay.metered.ca:443", username: "openrelayproject", credential: "openrelayproject" },
-                            { urls: "turns:openrelay.metered.ca:443?transport=tcp", username: "openrelayproject", credential: "openrelayproject" }
+                            { urls: "turns:openrelay.metered.ca:443?transport=tcp", username: "openrelayproject", credential: "openrelayproject" },
+                            // Secours : openrelay.metered.ca résout parfois en IP
+                            // morte (192.0.2.1) — l'hôte alternatif répond sur 80/443
+                            { urls: "turn:openrelayproject.org:80", username: "openrelayproject", credential: "openrelayproject" },
+                            { urls: "turn:openrelayproject.org:443?transport=tcp", username: "openrelayproject", credential: "openrelayproject" },
+                            { urls: "turns:openrelayproject.org:443", username: "openrelayproject", credential: "openrelayproject" }
                         ]
                     }
                 });
@@ -1069,6 +1122,7 @@
                 peer.on("error", (err) => {
                     if (isStale()) return;
                     if (err && err.type === "peer-unavailable") {
+                        sawPeerUnavailable = true;
                         scheduleAttempt(2000);
                     } else if (!connected) {
                         setConnectionStatus("Secours Local", "bg-tribu-gold");
@@ -1137,7 +1191,9 @@
             if (isRealHost) {
                 let openConns = 0;
                 hostConnections.forEach((c) => { if (c.open) openConns++; });
-                connCountEl.textContent = "📡 " + openConns + " connecté" + (openConns === 1 ? "" : "s");
+                // Format « ouverts/reçus » : 0/3 = 3 offres reçues, aucune ouverte
+                // (WebRTC échoue) ; 0/0 = aucune offre n'arrive (page hôte figée)
+                connCountEl.textContent = "📡 " + openConns + "/" + hostConnAttempts;
             }
             // QR d'invitation uniquement dans un VRAI salon : en lobby fictif, le
             // QR serait mort (aucun hôte derrière) et risquerait de faire ouvrir
