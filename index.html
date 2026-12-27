@@ -117,6 +117,7 @@
                 <span class="w-2 h-2 rounded-full bg-tribu-gold animate-pulse"></span>
                 <span id="connection-text">Prêt</span>
             </span>
+            <span id="header-conn-count" class="hidden inline-flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-full bg-white/10 text-purple-100 border border-white/10" title="Connexions ouvertes / offres reçues">📡 0/0</span>
             <button id="btn-phone-mode" title="Masquer l'écran partagé (100% smartphone)" class="px-2.5 py-2 rounded-xl bg-white/10 hover:bg-white/20 border border-white/10 transition active:scale-95 text-xs font-semibold flex items-center gap-1">
                 <span>📱</span>
                 <span id="phone-mode-label" class="hidden sm:inline">Mode Mobile</span>
@@ -713,8 +714,10 @@
         function renderRoom(state) {
             if (!state) {
                 showView("home");
+                updateConnCount();
                 return;
             }
+            updateConnCount();
             if (state.status === "lobby") {
                 showView("lobby");
                 renderLobby(state);
@@ -744,6 +747,27 @@
             // scrolle sur mobile — ainsi UNE capture du lobby suffit au diagnostic.
             const waitingStatus = document.getElementById("lobby-waiting-status");
             if (waitingStatus) waitingStatus.textContent = label;
+        }
+
+        // Badge « ouverts/reçus » — affiché côté hôte dans le lobby ET en partie.
+        // Format : « 📡 0/3 » = 3 offres reçues, aucune ouverte (WebRTC échoue) ;
+        // « 📡 0/0 » = aucune offre n'arrive (page hôte figée/périmée ou broker) ;
+        // « 📡 2/2 » = tout est connecté.
+        function updateConnCount() {
+            const isRealHost = !!(roomState && roomState.hostId === currentUserId && !roomState.isDemo);
+            let openConns = 0;
+            hostConnections.forEach((c) => { if (c.open) openConns++; });
+            const text = "📡 " + openConns + "/" + hostConnAttempts;
+            const header = document.getElementById("header-conn-count");
+            if (header) {
+                header.classList.toggle("hidden", !isRealHost);
+                header.textContent = text;
+            }
+            const lobby = document.getElementById("lobby-conn-count");
+            if (lobby) {
+                lobby.classList.toggle("hidden", !isRealHost);
+                lobby.textContent = text;
+            }
         }
 
         function setupBroadcastFallback(code) {
@@ -879,7 +903,9 @@
                     hostConnections.add(conn);
                     // Rafraîchit le badge 📡 immédiatement (sinon il n'apparaîtrait
                     // qu'au prochain envoi d'état, jamais venu sans joueur connecté)
-                    if (roomState && roomState.status === "lobby") renderRoom(roomState);
+                    updateConnCount();
+                    conn.on("open", () => { updateConnCount(); });
+                    conn.on("close", () => { updateConnCount(); });
                     conn.on("data", (msg) => {
                         if (!msg || !roomState) return;
                         if (msg.type === "join" && msg.player) {
@@ -960,6 +986,7 @@
                 let finalTimer = null;
                 let sawPeerUnavailable = false;
                 let lastIceState = "";
+                let sawIceFailed = false;
                 const pendingConns = new Set();
 
                 const closeQuietly = (c) => { try { c.close(); } catch (e) {} };
@@ -971,7 +998,7 @@
                     failed = true;
                     // Diagnostic précis : « Hôte introuvable » (broker ne connaît
                     // pas le salon) vs « P2P bloqué » (ICE/WebRTC en échec)
-                    if (lastIceState === "failed") {
+                    if (sawIceFailed) {
                         setConnectionStatus("P2P bloqué (pare-feu/réseau)", "bg-red-400");
                         if (!failToastShown) {
                             failToastShown = true;
@@ -1027,7 +1054,7 @@
                     attempts++;
                     setConnectionStatus(
                         "Connexion (" + attempts + "/" + maxAttempts + ")..." +
-                        (lastIceState === "failed" ? " · ICE bloqué" : ""),
+                        (lastIceState ? " · ICE " + lastIceState : ""),
                         "bg-tribu-gold"
                     );
                     const conn = peer.connect(targetHostId, { reliable: true });
@@ -1041,12 +1068,14 @@
                             pc.addEventListener("iceconnectionstatechange", () => {
                                 if (isStale() || connected) return;
                                 lastIceState = pc.iceConnectionState;
-                                if (lastIceState === "failed") {
-                                    setConnectionStatus(
-                                        "Connexion (" + attempts + "/" + maxAttempts + ")… · ICE bloqué",
-                                        "bg-red-400"
-                                    );
-                                }
+                                if (lastIceState === "failed") sawIceFailed = true;
+                                // État ICE en direct dans le statut : « · ICE checking »
+                                // prouve que l'offre est routée mais la réponse tarde ;
+                                // « · ICE failed » = WebRTC bloqué (réseau/TURN)
+                                setConnectionStatus(
+                                    "Connexion (" + attempts + "/" + maxAttempts + ")… · ICE " + lastIceState,
+                                    sawIceFailed ? "bg-red-400" : "bg-tribu-gold"
+                                );
                             });
                         }
                     } catch (e) {}
@@ -1184,17 +1213,8 @@
                 const waitCode = document.getElementById("lobby-waiting-code");
                 if (waitCode) waitCode.textContent = "Salon cherché : " + state.code;
             }
-            // Côté hôte : nombre de connexions P2P réellement ouvertes (diagnostic)
-            const connCountEl = document.getElementById("lobby-conn-count");
-            const isRealHost = state.hostId === currentUserId && !state.isDemo;
-            connCountEl.classList.toggle("hidden", !isRealHost);
-            if (isRealHost) {
-                let openConns = 0;
-                hostConnections.forEach((c) => { if (c.open) openConns++; });
-                // Format « ouverts/reçus » : 0/3 = 3 offres reçues, aucune ouverte
-                // (WebRTC échoue) ; 0/0 = aucune offre n'arrive (page hôte figée)
-                connCountEl.textContent = "📡 " + openConns + "/" + hostConnAttempts;
-            }
+            // Badge 📡 « ouverts/reçus » (diagnostic) — voir updateConnCount()
+            updateConnCount();
             // QR d'invitation uniquement dans un VRAI salon : en lobby fictif, le
             // QR serait mort (aucun hôte derrière) et risquerait de faire ouvrir
             // à l'hôte son propre lien ?room=, ce qui détruirait le salon.
@@ -1526,6 +1546,7 @@
             roomState = null;
             isDemoMode = false;
             showView("home");
+            updateConnCount(); // cache le badge 📡 de l'en-tête
         }
 
         function startGame() {
