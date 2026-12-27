@@ -102,7 +102,7 @@
     <canvas id="confetti-canvas" class="fixed inset-0 pointer-events-none z-40"></canvas>
 
     <!-- En-tête global -->
-    <header class="w-full max-w-3xl mx-auto px-4 pt-4 pb-2 flex items-center justify-between gap-2">
+    <header class="w-full max-w-3xl mx-auto px-4 pt-4 pb-2 flex flex-wrap items-center justify-between gap-2">
         <div class="flex items-center gap-2.5">
             <div class="w-10 h-10 rounded-2xl bg-gradient-to-br from-tribu-gold to-tribu-accent flex items-center justify-center text-xl shadow-lg">
                 ⚡
@@ -112,8 +112,8 @@
                 <p class="text-[11px] text-purple-200/70 leading-tight">Quiz buzzer temps réel</p>
             </div>
         </div>
-        <div class="flex items-center gap-2">
-            <span id="connection-badge" class="hidden sm:inline-flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-full bg-white/10 text-purple-100 border border-white/10">
+        <div class="flex items-center gap-2 ml-auto">
+            <span id="connection-badge" class="inline-flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-full bg-white/10 text-purple-100 border border-white/10">
                 <span class="w-2 h-2 rounded-full bg-tribu-gold animate-pulse"></span>
                 <span id="connection-text">Prêt</span>
             </span>
@@ -196,6 +196,11 @@
                 <button id="btn-leave-room" class="px-4 py-2 rounded-xl bg-white/10 hover:bg-red-500/30 border border-white/10 text-xs font-semibold transition">
                     Quitter
                 </button>
+            </div>
+
+            <!-- Affiché tant que le salon n'est pas synchronisé avec l'hôte -->
+            <div id="lobby-waiting" class="hidden bg-amber-500/15 border border-amber-400/40 text-amber-100 rounded-2xl p-3.5 text-sm text-center font-semibold">
+                ⏳ En attente de la connexion à l'hôte… Si ça dure, vérifie que le salon a bien été créé sur l'appareil hôte.
             </div>
 
             <!-- Liste des joueurs -->
@@ -1048,6 +1053,8 @@
 
         function renderLobby(state) {
             document.getElementById("lobby-code").textContent = state.code + " · " + APP_VERSION;
+            // Tant qu'aucun état n'a été reçu de l'hôte, on affiche un avertissement
+            document.getElementById("lobby-waiting").classList.toggle("hidden", state.hostId !== "host_pending");
             renderInviteQr(state.code);
             const badge = document.getElementById("lobby-mode-badge");
             badge.textContent = state.isDemo ? "Démo Locale" : (state.hostId === currentUserId ? "Hôte P2P" : "Joueur P2P");
