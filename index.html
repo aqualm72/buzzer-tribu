@@ -209,7 +209,8 @@
             <!-- Affiché tant que le salon n'est pas synchronisé avec l'hôte -->
             <div id="lobby-waiting" class="hidden bg-amber-500/15 border border-amber-400/40 text-amber-100 rounded-2xl p-3.5 text-sm text-center font-semibold">
                 ⏳ En attente de la connexion à l'hôte… Si ça dure, vérifie que le salon a bien été créé sur l'appareil hôte.
-                <span id="lobby-waiting-status" class="block mt-1.5 text-xs font-normal text-amber-200/90">Connexion au serveur…</span>
+                <span id="lobby-waiting-code" class="block mt-1.5 text-xs font-normal text-amber-200/90">Salon cherché : —</span>
+                <span id="lobby-waiting-status" class="block mt-1 text-xs font-normal text-amber-200/90">Connexion au serveur…</span>
                 <button id="btn-waiting-retry" type="button" class="mt-2.5 px-4 py-1.5 rounded-xl bg-amber-400 text-amber-950 text-xs font-bold hover:bg-amber-300 transition">🔄 Réessayer</button>
             </div>
 
@@ -809,6 +810,10 @@
             broadcastRoomState(next);
         }
 
+        // Horodatage du dernier toast « code déjà pris » (évite le spam quand la
+        // reprise automatique du peer hôte retente toutes les quelques secondes)
+        let hostUnavailableToastAt = 0;
+
         function initPeerHost(code) {
             cleanupPeer();
             shuttingDown = false;
@@ -836,7 +841,9 @@
                     }
                 });
                 let salonAnnonce = false;
+                let hostOpened = false;
                 peer.on("open", () => {
+                    hostOpened = true;
                     setConnectionStatus("P2P Actif (" + code + ")", "bg-tribu-teal");
                     if (!salonAnnonce) {
                         salonAnnonce = true;
@@ -885,13 +892,36 @@
                 peer.on("error", (err) => {
                     if (err && err.type === "unavailable-id") {
                         setConnectionStatus("Code déjà pris", "bg-red-400");
-                        showToast("Ce code de salon est déjà utilisé, crée un nouveau salon.", "error");
+                        if (Date.now() - hostUnavailableToastAt > 15000) {
+                            hostUnavailableToastAt = Date.now();
+                            showToast("Salon déjà enregistré sur le serveur — reprise automatique en cours…", "info");
+                        }
                     } else {
                         setConnectionStatus("Secours Local", "bg-tribu-gold");
                     }
+                    // Reprise automatique : si le peer n'a JAMAIS pu s'ouvrir
+                    // (réseau coupé au démarrage, enregistrement périmé après un
+                    // rechargement), le salon restait mort alors que le QR était
+                    // affiché → les clients restaient en « Hôte introuvable ».
+                    // (Après un premier "open", c'est "disconnected" qui gère la
+                    // reconnexion via peer.reconnect().)
+                    if (hostOpened && peer && !peer.destroyed) return;
+                    const failedPeer = peer;
+                    setTimeout(() => {
+                        if (peer !== failedPeer) return;
+                        if (!roomState || roomState.code !== code || roomState.hostId !== currentUserId) return;
+                        setConnectionStatus("Reconnexion…", "bg-tribu-gold");
+                        initPeerHost(code);
+                    }, 4000);
                 });
             } catch (e) {
                 setConnectionStatus("Secours Local", "bg-tribu-gold");
+                // Échec synchrone de création du peer : on retente aussi.
+                setTimeout(() => {
+                    if (!roomState || roomState.code !== code || roomState.hostId !== currentUserId) return;
+                    setConnectionStatus("Reconnexion…", "bg-tribu-gold");
+                    initPeerHost(code);
+                }, 5000);
             }
         }
 
@@ -1069,8 +1099,15 @@
 
         function renderLobby(state) {
             document.getElementById("lobby-code").textContent = state.code + " · " + APP_VERSION;
-            // Tant qu'aucun état n'a été reçu de l'hôte, on affiche un avertissement
-            document.getElementById("lobby-waiting").classList.toggle("hidden", state.hostId !== "host_pending");
+            // Tant qu'aucun état n'a été reçu de l'hôte, on affiche un avertissement.
+            // On y affiche aussi le code cherché : une seule capture du lobby
+            // suffit alors pour comparer avec le code affiché sur l'hôte.
+            const waitingForHost = state.hostId === "host_pending";
+            document.getElementById("lobby-waiting").classList.toggle("hidden", !waitingForHost);
+            if (waitingForHost) {
+                const waitCode = document.getElementById("lobby-waiting-code");
+                if (waitCode) waitCode.textContent = "Salon cherché : " + state.code;
+            }
             // Côté hôte : nombre de connexions P2P réellement ouvertes (diagnostic)
             const connCountEl = document.getElementById("lobby-conn-count");
             const isRealHost = state.hostId === currentUserId && !state.isDemo;
