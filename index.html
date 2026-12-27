@@ -851,40 +851,6 @@
             }
         }
 
-        function initPeerClient(code, player) {
-            cleanupPeer();
-            setupBroadcastFallback(code);
-            if (broadcastChannel) {
-                broadcastChannel.postMessage({ type: "join", senderId: currentUserId, player: player });
-            }
-            if (typeof Peer === "undefined") {
-                setConnectionStatus("Secours Local", "bg-tribu-gold");
-                return;
-            }
-            try {
-                peer = new Peer(undefined, { debug: 0 });
-                peer.on("open", () => {
-                    setConnectionStatus("Connexion P2P...", "bg-tribu-gold");
-                    const conn = peer.connect("buzzer-tribu-" + code, { reliable: true });
-                    clientConn = conn;
-                    conn.on("open", () => {
-                        setConnectionStatus("Connecté P2P", "bg-tribu-teal");
-                        conn.send({ type: "join", player: player });
-                    });
-                    conn.on("data", (msg) => {
-                        if (msg && msg.type === "state" && msg.state) {
-                            roomState = msg.state;
-                            renderRoom(roomState);
-                        }
-                    });
-                    conn.on("close", () => setConnectionStatus("Déconnecté", "bg-red-400"));
-                    conn.on("error", () => setConnectionStatus("Secours Local", "bg-tribu-gold"));
-                });
-                peer.on("error", () => setConnectionStatus("Secours Local", "bg-tribu-gold"));
-            } catch (e) {
-                setConnectionStatus("Secours Local", "bg-tribu-gold");
-            }
-        }
         function renderInviteQr(code) {
             const container = document.getElementById("lobby-qrcode");
             const input = document.getElementById("lobby-invite-url");
