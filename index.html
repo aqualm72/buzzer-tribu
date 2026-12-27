@@ -578,7 +578,7 @@
         // -------------------------------------------------------------
         let currentUserId = "p_" + Math.random().toString(36).slice(2, 9);
         let peer = null;
-        let hostConnections = new Map();
+        let hostConnections = new Set();
         let clientConn = null;
         let broadcastChannel = null;
 
@@ -810,7 +810,7 @@
                     showToast("Salon " + code + " prêt ! Les joueurs peuvent rejoindre.", "success");
                 });
                 peer.on("connection", (conn) => {
-                    hostConnections.set(conn.peer, conn);
+                    hostConnections.add(conn);
                     conn.on("data", (msg) => {
                         if (!msg || !roomState) return;
                         if (msg.type === "join" && msg.player) {
@@ -830,7 +830,7 @@
                         if (roomState) conn.send({ type: "state", state: roomState });
                     });
                     conn.on("close", () => {
-                        hostConnections.delete(conn.peer);
+                        hostConnections.delete(conn);
                         if (conn.playerId) removePlayerFromRoom(conn.playerId);
                     });
                 });
