@@ -948,11 +948,33 @@
 
                 const closeQuietly = (c) => { try { c.close(); } catch (e) {} };
 
+                let failToastShown = false;
+                let reviveTimer = null;
                 const fail = () => {
                     if (failed || isStale() || connected) return;
                     failed = true;
                     setConnectionStatus("Hôte introuvable", "bg-red-400");
-                    showToast("Impossible de joindre l'hôte. Vérifie le code ou passe en Wi-Fi.", "error");
+                    if (!failToastShown) {
+                        failToastShown = true;
+                        showToast("Hôte introuvable pour l'instant — nouvelles tentatives automatiques en cours.", "error");
+                    }
+                    // On n'abandonne JAMAIS définitivement : l'hôte peut être
+                    // arrivé en retard ou son écran s'est rallumé entre-temps.
+                    // (Avant, « failed » bloquait tout → le client restait en
+                    // « Hôte introuvable » alors que l'hôte affichait « P2P Actif ».)
+                    if (reviveTimer) clearTimeout(reviveTimer);
+                    reviveTimer = setTimeout(() => {
+                        if (isStale() || connected) return;
+                        if (!peer || peer.destroyed) {
+                            joinRoom(code); // peer mort : tout recréer
+                            return;
+                        }
+                        failed = false;
+                        attempts = 0;
+                        finalTimer = null;
+                        setConnectionStatus("Nouvelle tentative…", "bg-tribu-gold");
+                        attemptConnect();
+                    }, 10000);
                 };
 
                 // Une seule prochaine tentative planifiée à la fois (pas d'emballement)
@@ -1334,6 +1356,7 @@
             currentRoomCode = code;
             roomState = createInitialRoomObject(code, player, false);
             saveHostSession(code, player);
+            requestHostWakeLock();
             initPeerHost(code);
             renderRoom(roomState);
         }
@@ -1365,6 +1388,7 @@
             currentRoomCode = code;
             roomState = createInitialRoomObject(code, player, false);
             saveHostSession(code, player);
+            requestHostWakeLock();
             initPeerHost(code);
             renderRoom(roomState);
         }
@@ -1388,6 +1412,23 @@
                 document.getElementById("host-restore-code").textContent = saved.code;
                 banner.classList.remove("hidden");
             }
+        }
+
+        // --- Écran hôte maintenu allumé -------------------------------------
+        // Sans ça, la veille du téléphone tue la connexion au serveur de
+        // signalisation : le salon disparaît côté clients (« Hôte introuvable »)
+        // alors que le badge hôte, figé, affiche encore « P2P Actif ».
+        let screenWakeLock = null;
+        async function requestHostWakeLock() {
+            try {
+                if (!("wakeLock" in navigator)) return;
+                screenWakeLock = await navigator.wakeLock.request("screen");
+                screenWakeLock.addEventListener("release", () => { screenWakeLock = null; });
+            } catch (e) {}
+        }
+        function releaseHostWakeLock() {
+            try { if (screenWakeLock) screenWakeLock.release(); } catch (e) {}
+            screenWakeLock = null;
         }
 
         function joinRoom(overrideCode) {
@@ -1424,6 +1465,7 @@
             stopTimerLoop();
             clearTimeout(advanceTimeout);
             clearHostSession();
+            releaseHostWakeLock();
             currentRoomCode = null;
             roomState = null;
             isDemoMode = false;
@@ -1676,6 +1718,11 @@
             if (document.visibilityState !== "visible") return;
             if (peer && !peer.destroyed && peer.disconnected) {
                 try { peer.reconnect(); } catch (e) {}
+            }
+            // L'écran s'est rallumé pendant qu'on était hôte : on remet le
+            // verrouillage d'écran (il est relâché automatiquement à la veille)
+            if (roomState && roomState.hostId === currentUserId && !isDemoMode && !screenWakeLock) {
+                requestHostWakeLock();
             }
         });
 
