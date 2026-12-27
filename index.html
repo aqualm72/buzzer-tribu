@@ -202,6 +202,8 @@
             <!-- Affiché tant que le salon n'est pas synchronisé avec l'hôte -->
             <div id="lobby-waiting" class="hidden bg-amber-500/15 border border-amber-400/40 text-amber-100 rounded-2xl p-3.5 text-sm text-center font-semibold">
                 ⏳ En attente de la connexion à l'hôte… Si ça dure, vérifie que le salon a bien été créé sur l'appareil hôte.
+                <span id="lobby-waiting-status" class="block mt-1.5 text-xs font-normal text-amber-200/90">Connexion au serveur…</span>
+                <button id="btn-waiting-retry" type="button" class="mt-2.5 px-4 py-1.5 rounded-xl bg-amber-400 text-amber-950 text-xs font-bold hover:bg-amber-300 transition">🔄 Réessayer</button>
             </div>
 
             <!-- Liste des joueurs -->
@@ -730,6 +732,10 @@
             const dot = document.querySelector("#connection-badge span");
             if (badgeText) badgeText.textContent = label;
             if (dot) dot.className = "w-2 h-2 rounded-full " + colorClass;
+            // Miroir dans la bannière ⏳ : le badge d'en-tête se cache quand on
+            // scrolle sur mobile — ainsi UNE capture du lobby suffit au diagnostic.
+            const waitingStatus = document.getElementById("lobby-waiting-status");
+            if (waitingStatus) waitingStatus.textContent = label;
         }
 
         function setupBroadcastFallback(code) {
@@ -815,6 +821,7 @@
                             { urls: "stun:stun.l.google.com:19302" },
                             { urls: "stun:stun1.l.google.com:19302" },
                             { urls: "stun:global.stun.twilio.com:3478" },
+                            { urls: "stun:stun.cloudflare.com:3478" },
                             { urls: "turn:openrelay.metered.ca:80", username: "openrelayproject", credential: "openrelayproject" },
                             { urls: "turn:openrelay.metered.ca:443", username: "openrelayproject", credential: "openrelayproject" },
                             { urls: "turns:openrelay.metered.ca:443?transport=tcp", username: "openrelayproject", credential: "openrelayproject" }
@@ -896,7 +903,7 @@
             try {
                 const targetHostId = "buzzer-tribu-" + String(code).toLowerCase();
                 let attempts = 0;
-                const maxAttempts = 6;
+                const maxAttempts = 8;
                 let connected = false;
                 let failed = false;
                 let finalTimer = null;
@@ -991,6 +998,7 @@
                             { urls: "stun:stun.l.google.com:19302" },
                             { urls: "stun:stun1.l.google.com:19302" },
                             { urls: "stun:global.stun.twilio.com:3478" },
+                            { urls: "stun:stun.cloudflare.com:3478" },
                             { urls: "turn:openrelay.metered.ca:80", username: "openrelayproject", credential: "openrelayproject" },
                             { urls: "turn:openrelay.metered.ca:443", username: "openrelayproject", credential: "openrelayproject" },
                             { urls: "turns:openrelay.metered.ca:443?transport=tcp", username: "openrelayproject", credential: "openrelayproject" }
@@ -1492,6 +1500,14 @@
 
             document.getElementById("btn-create-room").addEventListener("click", createRoom);
             document.getElementById("btn-join-room").addEventListener("click", () => joinRoom());
+            // Rejoue entièrement la tentative de connexion (nouveau peer, nouvelles
+            // tentatives) sans rouvrir le lien d'invitation.
+            document.getElementById("btn-waiting-retry").addEventListener("click", () => {
+                if (roomState && roomState.code && roomState.hostId === "host_pending") {
+                    showToast("Nouvelle tentative de connexion…", "info");
+                    joinRoom(roomState.code);
+                }
+            });
             document.getElementById("input-room-code").addEventListener("keydown", (e) => {
                 if (e.key === "Enter") { e.preventDefault(); joinRoom(); }
             });
