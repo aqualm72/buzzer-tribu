@@ -276,13 +276,14 @@
                         </span>
                     </div>
                     <div class="flex items-center gap-1.5 font-display font-bold text-xl shrink-0" id="game-timer-wrap">
+                        <span id="game-timer-label" class="hidden sm:inline text-xs uppercase tracking-wider text-purple-200/80">Réponse</span>
                         <span>⏱️</span>
-                        <span id="game-timer-text">10</span>s
+                        <span id="game-timer-text">--</span>
                     </div>
                 </div>
 
                 <!-- Barre de progression du chrono -->
-                <div class="w-full h-3 bg-black/40 rounded-full overflow-hidden border border-white/10">
+                <div id="game-timer-bar-wrap" class="w-full h-3 bg-black/40 rounded-full overflow-hidden border border-white/10 opacity-30 transition-opacity">
                     <div id="game-timer-bar" class="h-full bg-gradient-to-r from-tribu-teal via-tribu-gold to-tribu-accent transition-all duration-100 ease-linear" style="width: 100%;"></div>
                 </div>
 
@@ -623,30 +624,44 @@
                 setConnectionStatus("Local / Onglets", "bg-tribu-gold");
                 return;
             }
-            const peerId = "buzzer-tribu-" + code;
-            peer = new Peer(peerId, { debug: 0 });
-            peer.on("open", () => setConnectionStatus("P2P Actif", "bg-tribu-teal"));
-            peer.on("connection", (conn) => {
-                hostConnections.set(conn.peer, conn);
-                conn.on("data", (msg) => {
-                    if (!msg || !roomState) return;
-                    if (msg.type === "join" && msg.player) {
-                        const players = Object.assign({}, roomState.players || {});
-                        const existingScore = (players[msg.player.id] && players[msg.player.id].score) || 0;
-                        players[msg.player.id] = Object.assign({}, msg.player, { score: existingScore, locked: false });
-                        broadcastRoomState(Object.assign({}, roomState, { players: players }));
-                    } else if (msg.type === "buzz") {
-                        buzz(msg.playerId);
-                    } else if (msg.type === "answer") {
-                        submitAnswer(msg.text, msg.playerId);
+            try {
+                const peerId = "buzzer-tribu-" + code;
+                peer = new Peer(peerId, {
+                    debug: 0,
+                    config: {
+                        iceServers: [
+                            { urls: "stun:stun.l.google.com:19302" },
+                            { urls: "stun:global.stun.twilio.com:3478" }
+                        ]
                     }
                 });
-                conn.on("open", () => {
-                    if (roomState) conn.send({ type: "state", state: roomState });
+                peer.on("open", () => setConnectionStatus("P2P Actif", "bg-tribu-teal"));
+                peer.on("connection", (conn) => {
+                    hostConnections.set(conn.peer, conn);
+                    conn.on("data", (msg) => {
+                        if (!msg || !roomState) return;
+                        if (msg.type === "join" && msg.player) {
+                            const players = Object.assign({}, roomState.players || {});
+                            const existingScore = (players[msg.player.id] && players[msg.player.id].score) || 0;
+                            players[msg.player.id] = Object.assign({}, msg.player, { score: existingScore, locked: false });
+                            broadcastRoomState(Object.assign({}, roomState, { players: players }));
+                        } else if (msg.type === "buzz") {
+                            buzz(msg.playerId);
+                        } else if (msg.type === "answer") {
+                            submitAnswer(msg.text, msg.playerId);
+                        }
+                    });
+                    conn.on("open", () => {
+                        if (roomState) conn.send({ type: "state", state: roomState });
+                    });
+                    conn.on("close", () => hostConnections.delete(conn.peer));
                 });
-                conn.on("close", () => hostConnections.delete(conn.peer));
-            });
-            peer.on("error", () => setConnectionStatus("Secours Local", "bg-tribu-gold"));
+                peer.on("error", () => {
+                    setConnectionStatus("Secours Local", "bg-tribu-gold");
+                });
+            } catch (e) {
+                setConnectionStatus("Secours Local", "bg-tribu-gold");
+            }
         }
 
         function initPeerClient(code, player) {
@@ -655,91 +670,34 @@
             if (broadcastChannel) {
                 broadcastChannel.postMessage({ type: "join", senderId: currentUserId, player: player });
             }
-            if (typeof Peer === "undefined") return;
-            peer = new Peer(undefined, { debug: 0 });
-            peer.on("open", () => {
-                setConnectionStatus("Connexion P2P...", "bg-tribu-gold");
-                const conn = peer.connect("buzzer-tribu-" + code, { reliable: true });
-                clientConn = conn;
-                conn.on("open", () => {
-                    setConnectionStatus("Connecté P2P", "bg-tribu-teal");
-                    conn.send({ type: "join", player: player });
-                });
-                conn.on("data", (msg) => {
-                    if (msg && msg.type === "state" && msg.state) {
-                        roomState = msg.state;
-                        renderRoom(roomState);
-                    }
-                });
-                conn.on("close", () => setConnectionStatus("Déconnecté", "bg-red-400"));
-            });
-        }
-
-        function cleanupPeer() {
-            hostConnections.forEach(c => { try { c.close(); } catch (e) {} });
-            hostConnections.clear();
-            if (clientConn) { try { clientConn.close(); } catch (e) {} clientConn = null; }
-            if (peer) { try { peer.destroy(); } catch (e) {} peer = null; }
-            if (broadcastChannel) { try { broadcastChannel.close(); } catch (e) {} broadcastChannel = null; }
-        }
-
-        // -------------------------------------------------------------
-        // 5. ÉTAT DU JEU & VUES
-        // -------------------------------------------------------------
-        let selectedAvatar = AVATARS[0];
-        let isDemoMode = false;
-        let phoneOnlyMode = false;
-        let currentRoomCode = null;
-        let roomState = null;
-        let timerInterval = null;
-        let lastTickSec = null;
-        let advanceTimeout = null;
-
-        function showView(name) {
-            ["home", "lobby", "game", "end"].forEach(v => {
-                document.getElementById("view-" + v).classList.toggle("hidden", v !== name);
-            });
-        }
-
-        function applyPhoneOnlyMode(enabled) {
-            phoneOnlyMode = Boolean(enabled);
-            document.body.classList.toggle("phone-only-mode", phoneOnlyMode);
-            const checkbox = document.getElementById("toggle-hide-shared");
-            if (checkbox) checkbox.checked = phoneOnlyMode;
-            const label = document.getElementById("phone-mode-label");
-            if (label) label.textContent = phoneOnlyMode ? "Écran masqué" : "Mode Mobile";
-        }
-
-        function getPlayerInfo() {
-            const raw = document.getElementById("input-player-name").value.trim();
-            return {
-                id: currentUserId,
-                name: raw || "Joueur",
-                avatar: selectedAvatar
-            };
-        }
-
-        function createInitialRoomObject(code, hostPlayer, demo) {
-            const players = {};
-            players[hostPlayer.id] = Object.assign({}, hostPlayer, { score: 0, locked: false });
-            if (demo) {
-                players["bot_demo"] = { id: "bot_demo", name: "Bot Renard", avatar: "🦊", score: 0, locked: false };
+            if (typeof Peer === "undefined") {
+                setConnectionStatus("Secours Local", "bg-tribu-gold");
+                return;
             }
-            return {
-                code: code,
-                hostId: hostPlayer.id,
-                isDemo: Boolean(demo),
-                status: "lobby",
-                players: players,
-                questions: [],
-                qIndex: 0,
-                activeBuzzerId: null,
-                questionEndsAt: null,
-                revealInfo: null,
-                updatedAt: Date.now()
-            };
+            try {
+                peer = new Peer(undefined, { debug: 0 });
+                peer.on("open", () => {
+                    setConnectionStatus("Connexion P2P...", "bg-tribu-gold");
+                    const conn = peer.connect("buzzer-tribu-" + code, { reliable: true });
+                    clientConn = conn;
+                    conn.on("open", () => {
+                        setConnectionStatus("Connecté P2P", "bg-tribu-teal");
+                        conn.send({ type: "join", player: player });
+                    });
+                    conn.on("data", (msg) => {
+                        if (msg && msg.type === "state" && msg.state) {
+                            roomState = msg.state;
+                            renderRoom(roomState);
+                        }
+                    });
+                    conn.on("close", () => setConnectionStatus("Déconnecté", "bg-red-400"));
+                    conn.on("error", () => setConnectionStatus("Secours Local", "bg-tribu-gold"));
+                });
+                peer.on("error", () => setConnectionStatus("Secours Local", "bg-tribu-gold"));
+            } catch (e) {
+                setConnectionStatus("Secours Local", "bg-tribu-gold");
+            }
         }
-
         function renderInviteQr(code) {
             const container = document.getElementById("lobby-qrcode");
             const input = document.getElementById("lobby-invite-url");
@@ -749,37 +707,21 @@
             const inviteUrl = url.toString();
             input.value = inviteUrl;
             container.innerHTML = "";
-            if (typeof QRCode !== "undefined") {
-                new QRCode(container, {
-                    text: inviteUrl,
-                    width: 108,
-                    height: 108,
-                    colorDark: "#13072e",
-                    colorLight: "#ffffff",
-                    correctLevel: QRCode.CorrectLevel.M
-                });
-            }
-        }
-
-        function vibratePhone(pattern) {
-            try { if (navigator.vibrate) navigator.vibrate(pattern || 60); } catch (e) {}
-        }
-
-        // -------------------------------------------------------------
-        // 6. RENDU DES ÉCRANS
-        // -------------------------------------------------------------
-        function renderRoom(state) {
-            if (!state) return;
-            if (state.status === "lobby") {
-                renderLobby(state);
-                showView("lobby");
-            } else if (state.status === "playing" || state.status === "reveal") {
-                renderGame(state);
-                showView("game");
-            } else if (state.status === "end") {
-                stopTimerLoop();
-                renderEnd(state);
-                showView("end");
+            try {
+                if (typeof QRCode !== "undefined") {
+                    new QRCode(container, {
+                        text: inviteUrl,
+                        width: 108,
+                        height: 108,
+                        colorDark: "#13072e",
+                        colorLight: "#ffffff",
+                        correctLevel: QRCode.CorrectLevel.M
+                    });
+                } else {
+                    container.innerHTML = '<div class="w-[108px] h-[108px] flex items-center justify-center text-[10px] text-slate-700 font-semibold text-center p-1">QR indisponible<br>Utilisez le lien</div>';
+                }
+            } catch (e) {
+                container.innerHTML = '<div class="w-[108px] h-[108px] flex items-center justify-center text-[10px] text-slate-700 font-semibold text-center p-1">QR indisponible<br>Utilisez le lien</div>';
             }
         }
 
@@ -845,6 +787,7 @@
 
             if (state.status === "reveal" && state.revealInfo) {
                 stopTimerLoop();
+                setTimerUiIdle();
                 sReveal.classList.remove("hidden");
                 const info = state.revealInfo;
                 const badge = document.getElementById("reveal-badge");
@@ -854,7 +797,7 @@
                     badge.className = "text-2xl font-display font-bold text-tribu-teal";
                 } else {
                     sReveal.className = "w-full max-w-lg rounded-2xl p-5 border border-red-400/40 bg-red-500/15 text-center space-y-2 animate-pop";
-                    badge.innerHTML = info.reason === "all_locked" ? "😅 Personne n'a trouvé !" : "⏰ Temps écoulé !";
+                    badge.innerHTML = info.reason === "all_locked" ? "😅 Personne n'a trouvé !" : "😅 Tout le monde a passé son tour !";
                     badge.className = "text-2xl font-display font-bold text-red-300";
                 }
                 document.getElementById("reveal-answer").textContent = q.a;
@@ -862,7 +805,12 @@
                 return;
             }
 
-            startTimerLoop(state);
+            if (state.activeBuzzerId && state.questionEndsAt) {
+                startTimerLoop(state);
+            } else {
+                stopTimerLoop();
+                setTimerUiIdle();
+            }
 
             if (!state.activeBuzzerId) {
                 sBuzzer.classList.remove("hidden");
@@ -870,7 +818,7 @@
                 const hint = document.getElementById("buzzer-status-hint");
                 if (me && me.locked) {
                     btnBuzzer.disabled = true;
-                    hint.textContent = "🔒 Tu t'es trompé, attends la prochaine question !";
+                    hint.textContent = "🔒 Tu as raté ou dépassé les 10s, tu ne peux plus buzzer sur cette question !";
                 } else {
                     btnBuzzer.disabled = false;
                     hint.textContent = "Appuie sur le buzzer de ton téléphone ou Espace !";
@@ -909,6 +857,15 @@
         // -------------------------------------------------------------
         // 7. CHRONO (10 SECONDES) & LOGIQUE DE JEU
         // -------------------------------------------------------------
+        function setTimerUiIdle() {
+            const textEl = document.getElementById("game-timer-text");
+            const barWrap = document.getElementById("game-timer-bar-wrap");
+            const barEl = document.getElementById("game-timer-bar");
+            if (textEl) textEl.textContent = "--";
+            if (barWrap) barWrap.classList.add("opacity-30");
+            if (barEl) barEl.style.width = "100%";
+        }
+
         function stopTimerLoop() {
             if (timerInterval) { clearInterval(timerInterval); timerInterval = null; }
             lastTickSec = null;
@@ -916,12 +873,22 @@
 
         function startTimerLoop(state) {
             stopTimerLoop();
-            if (!state.questionEndsAt) return;
+            if (!state.activeBuzzerId || !state.questionEndsAt) {
+                setTimerUiIdle();
+                return;
+            }
+            const barWrap = document.getElementById("game-timer-bar-wrap");
+            if (barWrap) barWrap.classList.remove("opacity-30");
+
             const update = () => {
-                if (!roomState || roomState.status !== "playing") { stopTimerLoop(); return; }
+                if (!roomState || roomState.status !== "playing" || !roomState.activeBuzzerId || !roomState.questionEndsAt) {
+                    stopTimerLoop();
+                    setTimerUiIdle();
+                    return;
+                }
                 const remainingMs = Math.max(0, roomState.questionEndsAt - Date.now());
                 const sec = Math.ceil(remainingMs / 1000);
-                document.getElementById("game-timer-text").textContent = sec;
+                document.getElementById("game-timer-text").textContent = sec + "s";
                 document.getElementById("game-timer-bar").style.width = ((remainingMs / (QUESTION_DURATION * 1000)) * 100) + "%";
 
                 if (sec <= 3 && sec > 0 && sec !== lastTickSec) {
@@ -931,16 +898,7 @@
 
                 if (remainingMs <= 0 && (isDemoMode || roomState.hostId === currentUserId)) {
                     stopTimerLoop();
-                    if (roomState.activeBuzzerId) {
-                        resolveAnswerDecision(roomState.activeBuzzerId, false);
-                    } else {
-                        broadcastRoomState(Object.assign({}, roomState, {
-                            status: "reveal",
-                            activeBuzzerId: null,
-                            revealInfo: { correct: false, reason: "timeout" }
-                        }));
-                        scheduleNextQuestion();
-                    }
+                    resolveAnswerDecision(roomState.activeBuzzerId, false, true);
                 }
             };
             update();
@@ -1016,7 +974,13 @@
         }
 
         function startGame() {
-            if (!roomState || (roomState.hostId !== currentUserId && !isDemoMode)) return;
+            if (!roomState) {
+                startDemoMode();
+            }
+            if (roomState.hostId !== currentUserId && !isDemoMode) {
+                showToast("Seul l'hôte peut lancer la partie.", "info");
+                return;
+            }
             const count = parseInt(document.getElementById("select-question-count").value, 10) || 10;
             const cat = document.getElementById("select-category").value;
             let pool = cat === "ALL" ? QUESTIONS_BANK : QUESTIONS_BANK.filter(q => q.cat === cat);
@@ -1024,9 +988,11 @@
             const selected = shuffle(pool).slice(0, Math.min(count, pool.length));
 
             const resetPlayers = {};
-            Object.keys(roomState.players).forEach(id => {
+            Object.keys(roomState.players || {}).forEach(id => {
                 resetPlayers[id] = Object.assign({}, roomState.players[id], { score: 0, locked: false });
             });
+            stopTimerLoop();
+            clearTimeout(advanceTimeout);
             broadcastRoomState(Object.assign({}, roomState, {
                 players: resetPlayers,
                 questions: selected,
@@ -1034,8 +1000,9 @@
                 status: "playing",
                 activeBuzzerId: null,
                 revealInfo: null,
-                questionEndsAt: Date.now() + QUESTION_DURATION * 1000
+                questionEndsAt: null
             }));
+            showToast("Partie lancée !", "success");
         }
 
         function buzz(playerId) {
@@ -1076,14 +1043,7 @@
             if (!isDemoMode && roomState.hostId !== currentUserId) {
                 if (clientConn && clientConn.open) clientConn.send({ type: "answer", playerId: pid, text: rawText });
                 if (broadcastChannel) broadcastChannel.postMessage({ type: "answer", senderId: currentUserId, playerId: pid, text: rawText });
-                return;
-            }
-
-            const q = roomState.questions[roomState.qIndex];
-            resolveAnswerDecision(pid, isAnswerCorrect(rawText, q));
-        }
-
-        function resolveAnswerDecision(playerId, ok) {
+        function resolveAnswerDecision(playerId, ok, timedOut = false) {
             if (!roomState || roomState.status !== "playing") return;
             const updatedPlayers = Object.assign({}, roomState.players);
 
@@ -1097,6 +1057,7 @@
                 broadcastRoomState(Object.assign({}, roomState, {
                     players: updatedPlayers,
                     activeBuzzerId: null,
+                    questionEndsAt: null,
                     status: "reveal",
                     revealInfo: { correct: true, winnerName: updatedPlayers[playerId].name }
                 }));
@@ -1111,13 +1072,19 @@
                     const form = document.getElementById("answer-form");
                     form.classList.add("animate-shake");
                     setTimeout(() => form.classList.remove("animate-shake"), 400);
-                    showToast("Raté ! Les autres peuvent re-buzzer (10s) !", "error");
+                    showToast(
+                        timedOut
+                            ? "Temps écoulé ! Tu ne peux plus buzzer sur cette question."
+                            : "Raté ! Tu ne peux plus buzzer sur cette question.",
+                        "error"
+                    );
                 }
 
                 if (allLocked) {
                     broadcastRoomState(Object.assign({}, roomState, {
                         players: updatedPlayers,
                         activeBuzzerId: null,
+                        questionEndsAt: null,
                         status: "reveal",
                         revealInfo: { correct: false, reason: "all_locked" }
                     }));
@@ -1126,7 +1093,7 @@
                     broadcastRoomState(Object.assign({}, roomState, {
                         players: updatedPlayers,
                         activeBuzzerId: null,
-                        questionEndsAt: Date.now() + QUESTION_DURATION * 1000
+                        questionEndsAt: null
                     }));
                 }
             }
