@@ -410,6 +410,53 @@
 
     <script>
         // -------------------------------------------------------------
+        // 0. FILET ICE : candidats reçus AVANT la description distante
+        // -------------------------------------------------------------
+        // PeerJS ajoute chaque candidat dès réception, sans attendre la
+        // setRemoteDescription en cours de traitement (les messages ne sont
+        // pas séquentiés — peer.ts : connection.handleMessage(message)
+        // non awaité). En LAN tout arrive en quelques millisecondes : les
+        // premiers candidats de l'hôte (les directs, en IP locale) tombent
+        // dans la fenêtre de pose de la réponse → addIceCandidate lève une
+        // exception → candidat PERDU. Il ne reste que le srflx (STUN), qui
+        // impose du NAT hairpin (souvent bloqué sur box domestiques) →
+        // l'ICE reste en « checking » puis meurt, côté hôte comme client.
+        // Fix : mettre en file d'attente tout candidat reçu tant que la
+        // description distante n'est pas posée, puis vider la file juste
+        // après — sans jamais perdre un candidat, quoi qu'en dise PeerJS.
+        (function shimIceCandidateQueue() {
+            if (!window.RTCPeerConnection) return;
+            const queues = new WeakMap();   // pc → candidats en attente
+            const origAdd = RTCPeerConnection.prototype.addIceCandidate;
+            const origSetRemote = RTCPeerConnection.prototype.setRemoteDescription;
+            RTCPeerConnection.prototype.addIceCandidate = function (cand) {
+                if (!this.remoteDescription) {
+                    let q = queues.get(this);
+                    if (!q) { q = []; queues.set(this, q); }
+                    if (cand) q.push(cand);   // le null = fin de candidats, inutile
+                    return Promise.resolve();
+                }
+                return origAdd.call(this, cand);
+            };
+            RTCPeerConnection.prototype.setRemoteDescription = function (desc) {
+                const pc = this;
+                return origSetRemote.call(this, desc).then(function (res) {
+                    const q = queues.get(pc);
+                    if (q && q.length) {
+                        queues.delete(pc);
+                        for (const c of q) {
+                            try {
+                                const p = origAdd.call(pc, c);
+                                if (p && typeof p.catch === "function") p.catch(function () {});
+                            } catch (e) {}
+                        }
+                    }
+                    return res;
+                });
+            };
+        })();
+
+        // -------------------------------------------------------------
         // 1. BANQUE DE QUESTIONS EN FRANÇAIS
         // -------------------------------------------------------------
         const QUESTIONS_BANK = [
