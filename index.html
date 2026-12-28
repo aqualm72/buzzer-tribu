@@ -700,7 +700,7 @@
         let isDemoMode = false;
         // Marqueur de version affiché à l'écran : permet de vérifier en un coup d'œil
         // que tous les téléphones tournent bien la dernière version déployée.
-        const APP_VERSION = "v12";
+        const APP_VERSION = "v13";
         let selectedAvatar = AVATARS[0];
         let phoneOnlyMode = false;
         let timerInterval = null;
@@ -889,6 +889,7 @@
                     if (hostPairSt.fail) bits.push(hostPairSt.fail + " échec");
                     if (hostPairSt.wait) bits.push(hostPairSt.wait + " att");
                     if (bits.length) text += " (" + bits.join(" ") + ")";
+                    if (hostPairDetail) text += " · paire " + hostPairDetail;
                     text += " · envoi " + hostPairBestSent + " o / reçu " + hostPairBestRecv + " o";
                     if (hostPairTsSeen) {
                         const ageOf = (t) => t > 0 ? Math.max(0, Math.round((Date.now() - t) / 1000)) + "s" : "—";
@@ -945,6 +946,11 @@
                             hostPairRecvTs = rep.lastPacketReceivedTimestamp;
                         }
                     });
+                    // Détail des paires (v13) : les extrémités vérifiées — on
+                    // garde le dernier résultat non vide (un snapshot jeune de
+                    // tentative fraîche peut être vide).
+                    const hDetail = pairDetailFrom(stats, window.__btIceCandLanAddr || "");
+                    if (hDetail) hostPairDetail = hDetail;
                     updateConnCount();
                 }).catch(() => {});
             } catch (e) {}
@@ -1124,6 +1130,56 @@
             return c;
         }
 
+        // IP compacte pour le détail des paires : IPv6 tronqué (trop long),
+        // IPv4 complet — l'adresse DÉCIDE : 192.168.1.84 = LAN, 0.0.0.0 =
+        // candidat nul, 86.x = srflx/public.
+        function epIp(a) {
+            a = String(a || "?");
+            if (a.indexOf(":") !== -1) {
+                const g = a.split(":");
+                return g.length > 3 ? g.slice(0, 3).join(":") + ":…" : a;
+            }
+            return a;
+        }
+
+        // Détail des paires (les 2 plus actives d'abord) :
+        // « 192.168.1.84→192.168.1.151 cours » — les EXTRÉMITÉS réellement
+        // vérifiées. Un endpoint exotique (0.0.0.0, IPv6, srflx seul)
+        // explique l'échec ; les bonnes IP en cours = le direct est tenté
+        // et la réponse ne revient pas (réseau/pare-feu). L'IP distante
+        // vient du stats ; si le navigateur ne l'expose pas (remote-
+        // candidates parfois sans address), on retombe sur l'IP LAN
+        // capturée à l'ajout du candidat (file ICE).
+        function pairDetailFrom(stats, fallbackRemote) {
+            const cands = {};
+            try {
+                stats.forEach((rep) => {
+                    if (!rep) return;
+                    if (rep.type === "local-candidate" || rep.type === "remote-candidate") cands[rep.id] = rep;
+                });
+            } catch (e) {}
+            const order = { succeeded: 0, "in-progress": 1, failed: 2, waiting: 3, frozen: 4 };
+            const short = { succeeded: "ok", "in-progress": "cours", failed: "échec", waiting: "att", frozen: "gel" };
+            const rows = [];
+            try {
+                stats.forEach((rep) => {
+                    if (!rep || rep.type !== "candidate-pair") return;
+                    const lc = cands[rep.localCandidateId] || {};
+                    const rc = cands[rep.remoteCandidateId] || {};
+                    const la = lc.address || lc.ip || "?";
+                    const ra = rc.address || rc.ip || fallbackRemote || "?";
+                    const s = String(rep.state || "");
+                    rows.push({
+                        s: s,
+                        txt: epIp(la) + "→" + epIp(ra) + " " + (short[s] || s || "?"),
+                        o: order[s] === undefined ? 9 : order[s]
+                    });
+                });
+            } catch (e) {}
+            rows.sort((a, b) => a.o - b.o);
+            return rows.slice(0, 2).map((r) => r.txt).join(" + ");
+        }
+
         function setupBroadcastFallback(code) {
             if (broadcastChannel) broadcastChannel.close();
             if (!("BroadcastChannel" in window)) return;
@@ -1214,6 +1270,7 @@
         let hostPairSentTs = 0;     // dernier paquet envoyé vu (max monotone)
         let hostPairRecvTs = 0;     // dernier paquet reçu vu (max monotone)
         let hostPairTsSeen = false; // le navigateur expose-t-il lastPacket* ?
+        let hostPairDetail = "";     // dernier détail de paires non vide (v13)
         // Dernière erreur du peer hôte (badge « ⚠ ID pris »…) : explique
         // POURQUOI le peer a été recréé (boucle « code déjà pris », coupure
         // réseau, panne du broker…).
@@ -1611,6 +1668,13 @@
                                         if (pairSt.fail) stBits.push(pairSt.fail + " échec");
                                         if (pairSt.wait) stBits.push(pairSt.wait + " att");
                                         const stPart = stBits.length ? " (" + stBits.join(" ") + ")" : "";
+                                        // Détail des paires : QUELLES extrémités sont
+                                        // vérifiées ? « paire 192.168.1.84→192.168.1.151
+                                        // cours » = direct LAN tenté entre les BONNES IP ;
+                                        // un endpoint exotique (0.0.0.0, IPv6, srflx seul)
+                                        // expliquerait l'échec sans réponse.
+                                        const paireTxt = pairDetailFrom(stats, window.__btIceCandLanAddr || "");
+                                        const pairePart = paireTxt ? " · paire " + paireTxt : "";
                                         const bytesPart = pairBestTotal ? " · envoi " + pairBestSent + " o / reçu " + pairBestRecv + " o" : "";
                                         // « paq env 2s » = dernier paquet (STUN inclus)
                                         // envoyé il y a 2 s. Si le compteur AGE sans
@@ -1634,7 +1698,27 @@
                                             rejPart = " · " + window.__btIceCandRejected + " rejets";
                                             if (window.__btIceCandFirstErr) rejPart += " (" + window.__btIceCandFirstErr + ")";
                                         }
-                                        lastCandInfo = " · nous " + (ours || "?") + " → " + hostPart + pairPart + stPart + bytesPart + paqPart + extraPart + rejPart;
+                                        // Candidats du hôte REÇUS par nous (compteur du
+                                        // file ICE — le stats remote n'expose pas
+                                        // toujours l'IP) : « 12 cand. (LAN
+                                        // 192.168.1.151+srflx) » prouve que la voie
+                                        // hôte→téléphone fonctionne.
+                                        let shimPart = "";
+                                        const nCand = window.__btIceCandAdded || 0;
+                                        if (nCand > 0) {
+                                            shimPart = " · " + nCand + " cand.";
+                                            const tps = (window.__btIceCandTypes || []).join("+");
+                                            if (tps) {
+                                                const lan = window.__btIceCandLanAddr;
+                                                shimPart += " (" + (lan && tps.indexOf("LAN") !== -1 ? tps.replace("LAN", "LAN " + lan) : tps) + ")";
+                                            }
+                                        }
+                                        // En mode échec, l'état ICE disparaît du texte de
+                                        // base (remplacé par le message fail) : le
+                                        // remettre ici — « ICE checking » vs « ICE
+                                        // disconnected » change tout.
+                                        const icePart = (failed && lastIceState) ? " · ICE " + lastIceState : "";
+                                        lastCandInfo = " · nous " + (ours || "?") + " → " + hostPart + shimPart + pairPart + stPart + pairePart + bytesPart + paqPart + extraPart + rejPart + icePart;
                                         refreshIceStatus();
                                     }).catch(() => {});
                                 } catch (e) {}
