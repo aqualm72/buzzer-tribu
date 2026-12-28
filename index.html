@@ -919,8 +919,12 @@
             shuttingDown = false;
             hostConnAttempts = 0;
             try {
-                hostConnAllTime = parseInt(sessionStorage.getItem("bt_offers_" + String(code).toLowerCase()) || "0", 10) || 0;
-            } catch (e) { hostConnAllTime = 0; }
+                const stored = parseInt(sessionStorage.getItem("bt_offers_" + String(code).toLowerCase()) || "0", 10) || 0;
+                // Ne JAMAIS reculer : la mémoire en cours de vie protège si
+                // l'écriture échoue, le stockage apporte l'historique d'AVANT
+                // un rechargement de l'onglet.
+                hostConnAllTime = Math.max(hostConnAllTime, stored);
+            } catch (e) {}
             setupBroadcastFallback(code);
             if (typeof Peer === "undefined") {
                 setConnectionStatus("Local / Onglets", "bg-tribu-gold");
