@@ -426,6 +426,11 @@
         // après — sans jamais perdre un candidat, quoi qu'en dise PeerJS.
         (function shimIceCandidateQueue() {
             if (!window.RTCPeerConnection) return;
+            // Compteur de candidats DISTANTS réellement ajoutés à l'ICE —
+            // affiché côté hôte (« · N cand. ») : des offres reçues mais
+            // « 0 cand. » = les candidats du téléphone n'atteignent jamais
+            // l'ICE de l'hôte (le blocage est ENTRANT côté hôte).
+            window.__btIceCandAdded = 0;
             const queues = new WeakMap();   // pc → candidats en attente
             const origAdd = RTCPeerConnection.prototype.addIceCandidate;
             const origSetRemote = RTCPeerConnection.prototype.setRemoteDescription;
@@ -436,6 +441,7 @@
                     if (cand) q.push(cand);   // le null = fin de candidats, inutile
                     return Promise.resolve();
                 }
+                if (cand) window.__btIceCandAdded++;
                 return origAdd.call(this, cand);
             };
             RTCPeerConnection.prototype.setRemoteDescription = function (desc) {
@@ -445,6 +451,7 @@
                     if (q && q.length) {
                         queues.delete(pc);
                         for (const c of q) {
+                            window.__btIceCandAdded++;
                             try {
                                 const p = origAdd.call(pc, c);
                                 if (p && typeof p.catch === "function") p.catch(function () {});
@@ -652,7 +659,7 @@
         let isDemoMode = false;
         // Marqueur de version affiché à l'écran : permet de vérifier en un coup d'œil
         // que tous les téléphones tournent bien la dernière version déployée.
-        const APP_VERSION = "v4";
+        const APP_VERSION = "v5";
         let selectedAvatar = AVATARS[0];
         let phoneOnlyMode = false;
         let timerInterval = null;
@@ -811,6 +818,11 @@
             // courant est à 0 → une reprise du peer ou un rechargement a tout
             // remis à zéro (et tué la connexion en cours côté client).
             if (hostConnAllTime > hostConnAttempts) text += " · " + hostConnAllTime + " reçus";
+            // Candidats DISTANTS réellement arrivés à l'ICE de l'hôte :
+            // « 0/13 · 0 cand. » = les candidats du téléphone n'atteignent
+            // jamais l'hôte (problème entrant : pare-feu/avant que l'hôte
+            // ne les reçoive), « · N cand. » avec N>0 = l'hôte LES A.
+            if (hostConnAttempts > 0) text += " · " + (window.__btIceCandAdded || 0) + " cand.";
             if (lastHostPeerError) {
                 const errLabels = {
                     "unavailable-id": "ID pris", "network": "réseau", "server-error": "serveur",
@@ -1121,6 +1133,12 @@
                 let sawPeerUnavailable = false;
                 let lastIceState = "";
                 let sawIceFailed = false;
+                // Vrai dès le premier événement ICE : la description
+                // distante (réponse du hôte) a été posée — permet à fail()
+                // de distinguer « aucune réponse » de « réponse reçue mais
+                // lien jamais établi » (l'étiquette « sans réponse » était
+                // fausse quand des candidats arrivaient quand même).
+                let everAnswered = false;
                 let lastCandInfo = "";
                 // Mémoire du meilleur tag distant vu (les stats peuvent se vider
                 // après la mort d'un pc — on n'oublie jamais qu'un candidat a été
@@ -1135,11 +1153,14 @@
                 const fail = () => {
                     if (failed || isStale() || connected) return;
                     failed = true;
-                    // Diagnostic en 3 états pour trancher d'une seule capture :
+                    // Diagnostic en 4 états pour trancher d'une seule capture :
                     // 1. ICE en échec → réseau/TURN bloqué
                     // 2. peer-unavailable → le broker ne connaît PAS le salon
                     //    (page hôte fermée/figée, enregistrée « P2P Actif » à tort)
-                    // 3. sinon → offre routée mais aucune réponse (hôte figé
+                    // 3. réponse reçue mais aucun échec ICE → reste bloqué en
+                    //    « checking » : candidats inutilisables (mDNS non
+                    //    résolu, NAT hairpin) ou chemin réseau bloqué
+                    // 4. sinon → offre routée mais aucune réponse (hôte figé
                     //    APRÈS l'enregistrement, ou WebRTC muet côté hôte)
                     if (sawIceFailed) {
                         setConnectionStatus("P2P bloqué", "bg-red-400",
@@ -1154,6 +1175,13 @@
                         if (!failToastShown) {
                             failToastShown = true;
                             showToast("Le broker ne connaît pas ce salon — vérifie que la page hôte reste ouverte et au premier plan.", "error");
+                        }
+                    } else if (everAnswered) {
+                        setConnectionStatus("Réponse reçue", "bg-red-400",
+                            " — ICE bloqué (pare-feu/réseau)" + lastCandInfo);
+                        if (!failToastShown) {
+                            failToastShown = true;
+                            showToast("L'hôte a répondu mais le lien P2P ne s'établit pas — candidats inutilisables ou pare-feu.", "error");
                         }
                     } else {
                         setConnectionStatus("Hôte sans réponse", "bg-red-400",
@@ -1226,6 +1254,7 @@
                             pc.addEventListener("iceconnectionstatechange", () => {
                                 if (isStale() || connected) return;
                                 lastIceState = pc.iceConnectionState;
+                                everAnswered = true; // un événement ICE implique une réponse distante
                                 if (lastIceState === "failed") sawIceFailed = true;
                                 refreshIceStatus();
                                 try {
