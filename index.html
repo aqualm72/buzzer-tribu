@@ -700,7 +700,7 @@
         let isDemoMode = false;
         // Marqueur de version affiché à l'écran : permet de vérifier en un coup d'œil
         // que tous les téléphones tournent bien la dernière version déployée.
-        const APP_VERSION = "v10";
+        const APP_VERSION = "v11";
         let selectedAvatar = AVATARS[0];
         let phoneOnlyMode = false;
         let timerInterval = null;
@@ -1152,21 +1152,17 @@
                 peer = new Peer(peerId, {
                     debug: 0,
                     config: {
-                        // STUN = connexion directe · TURN (Open Relay, gratuit 20 Go/mois) = relais
-                        // quand le direct est bloqué (4G, NAT strict, pare-feu)
+                        // STUN uniquement : en LAN le direct suffit (même routeur).
+                        // TURN retiré (v11) : openrelay.metered.ca résout en
+                        // 192.0.2.1 (IP morte RFC 5737) et bloquait la fin de la
+                        // récolte ICE (« gl gathering ») sans jamais produire un
+                        // seul candidat relay. Besoin d'un relais plus tard (jeu
+                        // à distance) ? Créer un compte gratuit Metered.
                         iceServers: [
                             { urls: "stun:stun.l.google.com:19302" },
                             { urls: "stun:stun1.l.google.com:19302" },
                             { urls: "stun:global.stun.twilio.com:3478" },
-                            { urls: "stun:stun.cloudflare.com:3478" },
-                            { urls: "turn:openrelay.metered.ca:80", username: "openrelayproject", credential: "openrelayproject" },
-                            { urls: "turn:openrelay.metered.ca:443", username: "openrelayproject", credential: "openrelayproject" },
-                            { urls: "turns:openrelay.metered.ca:443?transport=tcp", username: "openrelayproject", credential: "openrelayproject" },
-                            // Secours : openrelay.metered.ca résout parfois en IP
-                            // morte (192.0.2.1) — l'hôte alternatif répond sur 80/443
-                            { urls: "turn:openrelayproject.org:80", username: "openrelayproject", credential: "openrelayproject" },
-                            { urls: "turn:openrelayproject.org:443?transport=tcp", username: "openrelayproject", credential: "openrelayproject" },
-                            { urls: "turns:openrelayproject.org:443", username: "openrelayproject", credential: "openrelayproject" }
+                            { urls: "stun:stun.cloudflare.com:3478" }
                         ]
                     }
                 });
@@ -1501,6 +1497,23 @@
                                     }).catch(() => {});
                                 } catch (e) {}
                             });
+                            // Échantillonnage périodique (v11) : les états de paires
+                            // et les octets évoluent SANS événement de transport —
+                            // sans ça la mesure se fige au premier instant (« envoi 0 »
+                            // mensonger, « 1 cours » figé). On rejoue l'événement
+                            // toutes les 3 s : même listener, zéro duplication.
+                            // Ne tick que si la réponse est reçue (sinon everAnswered
+                            // serait faussé) ; s'arrête si connecté, échoué,
+                            // clôturé ou si la tentative est remplacée.
+                            const iceTick = () => {
+                                if (connected || failed || isStale()) return;
+                                if (pc.connectionState === "closed") return;
+                                if (pc.remoteDescription) {
+                                    try { pc.dispatchEvent(new Event("iceconnectionstatechange")); } catch (e) {}
+                                }
+                                setTimeout(iceTick, 3000);
+                            };
+                            setTimeout(iceTick, 3000);
                         }
                     } catch (e) {}
 
@@ -1552,21 +1565,17 @@
                 peer = new Peer(undefined, {
                     debug: 0,
                     config: {
-                        // STUN = connexion directe · TURN (Open Relay, gratuit 20 Go/mois) = relais
-                        // quand le direct est bloqué (4G, NAT strict, pare-feu)
+                        // STUN uniquement : en LAN le direct suffit (même routeur).
+                        // TURN retiré (v11) : openrelay.metered.ca résout en
+                        // 192.0.2.1 (IP morte RFC 5737) et bloquait la fin de la
+                        // récolte ICE (« gl gathering ») sans jamais produire un
+                        // seul candidat relay. Besoin d'un relais plus tard (jeu
+                        // à distance) ? Créer un compte gratuit Metered.
                         iceServers: [
                             { urls: "stun:stun.l.google.com:19302" },
                             { urls: "stun:stun1.l.google.com:19302" },
                             { urls: "stun:global.stun.twilio.com:3478" },
-                            { urls: "stun:stun.cloudflare.com:3478" },
-                            { urls: "turn:openrelay.metered.ca:80", username: "openrelayproject", credential: "openrelayproject" },
-                            { urls: "turn:openrelay.metered.ca:443", username: "openrelayproject", credential: "openrelayproject" },
-                            { urls: "turns:openrelay.metered.ca:443?transport=tcp", username: "openrelayproject", credential: "openrelayproject" },
-                            // Secours : openrelay.metered.ca résout parfois en IP
-                            // morte (192.0.2.1) — l'hôte alternatif répond sur 80/443
-                            { urls: "turn:openrelayproject.org:80", username: "openrelayproject", credential: "openrelayproject" },
-                            { urls: "turn:openrelayproject.org:443?transport=tcp", username: "openrelayproject", credential: "openrelayproject" },
-                            { urls: "turns:openrelayproject.org:443", username: "openrelayproject", credential: "openrelayproject" }
+                            { urls: "stun:stun.cloudflare.com:3478" }
                         ]
                     }
                 });
