@@ -433,6 +433,8 @@
             window.__btIceCandAdded = 0;
             window.__btIceCandTypes = [];   // types vus : LAN/srflx/relay/mDNS
             window.__btIceCandLanAddr = ""; // 1re IP LAN brute vue (IP du joueur)
+            window.__btIceCandRejected = 0; // ajuts refusés par le navigateur
+            window.__btIceCandFirstErr = ""; // 1re erreur vue (type, 40 car. max)
             const btNoteCand = function (cand) {
                 window.__btIceCandAdded++;
                 try {
@@ -450,6 +452,29 @@
                     if (tag === "LAN" && !window.__btIceCandLanAddr && /^\d{1,3}(\.\d{1,3}){3}$/.test(addr)) window.__btIceCandLanAddr = addr;
                 } catch (e) {}
             };
+            // Exécute un ajout et compte les REJETS : PeerJS avale les erreurs
+            // dans un simple logger.log, et sans compteur un candidat refusé
+            // resterait invisible alors que le badge le crédite comme ajouté.
+            const btAddTracked = function (fn, obj, cand) {
+                try {
+                    const p = fn.call(obj, cand);
+                    if (p && typeof p.catch === "function") {
+                        p.catch(function (err) {
+                            window.__btIceCandRejected++;
+                            if (!window.__btIceCandFirstErr) {
+                                window.__btIceCandFirstErr = String((err && err.name) || err).slice(0, 40);
+                            }
+                        });
+                    }
+                    return p;
+                } catch (e) {
+                    window.__btIceCandRejected++;
+                    if (!window.__btIceCandFirstErr) {
+                        window.__btIceCandFirstErr = String((e && e.name) || e).slice(0, 40);
+                    }
+                    return Promise.resolve();
+                }
+            };
             const queues = new WeakMap();   // pc → candidats en attente
             const origAdd = RTCPeerConnection.prototype.addIceCandidate;
             const origSetRemote = RTCPeerConnection.prototype.setRemoteDescription;
@@ -461,7 +486,7 @@
                     return Promise.resolve();
                 }
                 if (cand) btNoteCand(cand);
-                return origAdd.call(this, cand);
+                return btAddTracked(origAdd, this, cand);
             };
             RTCPeerConnection.prototype.setRemoteDescription = function (desc) {
                 const pc = this;
@@ -471,10 +496,7 @@
                         queues.delete(pc);
                         for (const c of q) {
                             if (c) btNoteCand(c);
-                            try {
-                                const p = origAdd.call(pc, c);
-                                if (p && typeof p.catch === "function") p.catch(function () {});
-                            } catch (e) {}
+                            btAddTracked(origAdd, pc, c);
                         }
                     }
                     return res;
@@ -678,7 +700,7 @@
         let isDemoMode = false;
         // Marqueur de version affiché à l'écran : permet de vérifier en un coup d'œil
         // que tous les téléphones tournent bien la dernière version déployée.
-        const APP_VERSION = "v8";
+        const APP_VERSION = "v9";
         let selectedAvatar = AVATARS[0];
         let phoneOnlyMode = false;
         let timerInterval = null;
@@ -850,6 +872,13 @@
                 if (lanAddr && candTypes.indexOf("LAN") !== -1) candTypes = candTypes.replace("LAN", "LAN " + lanAddr);
                 if (candTypes) candPart += " (" + candTypes + ")";
                 text += candPart;
+                // Ajuts refusés par le navigateur (rare mais grave) : les montrer.
+                const rej = window.__btIceCandRejected || 0;
+                if (rej > 0) {
+                    text += " · " + rej + " rejet" + (rej > 1 ? "s" : "");
+                    const fe = window.__btIceCandFirstErr;
+                    if (fe) text += " (" + fe + ")";
+                }
             }
             if (lastHostPeerError) {
                 const errLabels = {
@@ -980,6 +1009,21 @@
                 });
             } catch (e) {}
             return { ok: ok, total: total };
+        }
+
+        // Octets échangés sur les paires (cumul) : « envoi 0 » = aucune
+        // vérification n'est partie ; « envoi >0 / reçu 0 » = on envoie dans
+        // le vide — rien ne revient de l'autre appareil.
+        function pairBytesFrom(stats) {
+            let sent = 0, recv = 0;
+            try {
+                stats.forEach((rep) => {
+                    if (!rep || rep.type !== "candidate-pair") return;
+                    sent += Number(rep.bytesSent) || 0;
+                    recv += Number(rep.bytesReceived) || 0;
+                });
+            } catch (e) {}
+            return { sent: sent, recv: recv };
         }
 
         function setupBroadcastFallback(code) {
@@ -1243,6 +1287,8 @@
                 // effacer une réussite transitoire de pair.
                 let pairBestOk = 0;
                 let pairBestTotal = 0;
+                let pairBestSent = 0;   // octets envoyés (cumul paires, monotone)
+                let pairBestRecv = 0;   // octets reçus (cumul paires, monotone)
                 const pendingConns = new Set();
 
                 const closeQuietly = (c) => { try { c.close(); } catch (e) {} };
@@ -1382,7 +1428,22 @@
                                             pairBestTotal = ps.total;
                                         }
                                         const pairPart = pairBestTotal ? " · paires " + pairBestOk + "/" + pairBestTotal : "";
-                                        lastCandInfo = " · nous " + (ours.join("+") || "?") + " → " + hostPart + pairPart;
+                                        // Octets ICE : « envoi 0 » = l'agent n'envoie
+                                        // même pas de vérifications ; « envoi >0,
+                                        // reçu 0 » = on envoie dans le vide (rien ne
+                                        // revient de l'autre appareil).
+                                        const pb = pairBytesFrom(stats);
+                                        if (pb.sent > pairBestSent) pairBestSent = pb.sent;
+                                        if (pb.recv > pairBestRecv) pairBestRecv = pb.recv;
+                                        const bytesPart = pairBestTotal ? " · envoi " + pairBestSent + " o / reçu " + pairBestRecv + " o" : "";
+                                        // Candidats refusés par le navigateur (PeerJS
+                                        // les avale en silence) : les montrer aussi.
+                                        let rejPart = "";
+                                        if (window.__btIceCandRejected > 0) {
+                                            rejPart = " · " + window.__btIceCandRejected + " rejets";
+                                            if (window.__btIceCandFirstErr) rejPart += " (" + window.__btIceCandFirstErr + ")";
+                                        }
+                                        lastCandInfo = " · nous " + (ours.join("+") || "?") + " → " + hostPart + pairPart + bytesPart + rejPart;
                                         refreshIceStatus();
                                     }).catch(() => {});
                                 } catch (e) {}
