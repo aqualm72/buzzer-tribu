@@ -700,7 +700,7 @@
         let isDemoMode = false;
         // Marqueur de version affiché à l'écran : permet de vérifier en un coup d'œil
         // que tous les téléphones tournent bien la dernière version déployée.
-        const APP_VERSION = "v11";
+        const APP_VERSION = "v12";
         let selectedAvatar = AVATARS[0];
         let phoneOnlyMode = false;
         let timerInterval = null;
@@ -879,6 +879,22 @@
                     const fe = window.__btIceCandFirstErr;
                     if (fe) text += " (" + fe + ")";
                 }
+                // Paires/octets/horodatages de la vue HÔTE (v12) : la moitié
+                // du chemin enfin visible dans la même capture que l'autre côté.
+                if (hostPairBestTotal > 0) {
+                    text += " · paires " + hostPairBestOk + "/" + hostPairBestTotal;
+                    const bits = [];
+                    if (hostPairSt.ok) bits.push(hostPairSt.ok + " ok");
+                    if (hostPairSt.prog) bits.push(hostPairSt.prog + " cours");
+                    if (hostPairSt.fail) bits.push(hostPairSt.fail + " échec");
+                    if (hostPairSt.wait) bits.push(hostPairSt.wait + " att");
+                    if (bits.length) text += " (" + bits.join(" ") + ")";
+                    text += " · envoi " + hostPairBestSent + " o / reçu " + hostPairBestRecv + " o";
+                    if (hostPairTsSeen) {
+                        const ageOf = (t) => t > 0 ? Math.max(0, Math.round((Date.now() - t) / 1000)) + "s" : "—";
+                        text += " · paq env " + ageOf(hostPairSentTs) + " / reç " + ageOf(hostPairRecvTs);
+                    }
+                }
             }
             if (lastHostPeerError) {
                 const errLabels = {
@@ -898,6 +914,40 @@
                 lobby.classList.toggle("hidden", !isRealHost);
                 lobby.textContent = text;
             }
+        }
+
+        // Snapshot des stats ICE de la vue HÔTE (v12) : nourrit les latchs
+        // ci-dessus puis rafraîchit le badge 📡 — mêmes métriques que côté
+        // client pour comparer les DEUX moitiés du chemin dans une capture.
+        function hostSampleIce(pc, conn) {
+            try {
+                pc.getStats().then((stats) => {
+                    if (!hostConnections.has(conn)) return;
+                    const ps = pairStatsFrom(stats);
+                    if (ps.ok > hostPairBestOk || (ps.ok === hostPairBestOk && ps.total > hostPairBestTotal)) {
+                        hostPairBestOk = ps.ok;
+                        hostPairBestTotal = ps.total;
+                    }
+                    const stc = pairStateCounts(stats);
+                    const stTotal = stc.ok + stc.prog + stc.fail + stc.wait;
+                    if (stTotal >= hostPairStTotal) { hostPairSt = stc; hostPairStTotal = stTotal; }
+                    const pb = pairBytesFrom(stats);
+                    if (pb.sent > hostPairBestSent) hostPairBestSent = pb.sent;
+                    if (pb.recv > hostPairBestRecv) hostPairBestRecv = pb.recv;
+                    stats.forEach((rep) => {
+                        if (!rep || rep.type !== "candidate-pair") return;
+                        if (typeof rep.lastPacketSentTimestamp === "number" && rep.lastPacketSentTimestamp > hostPairSentTs) {
+                            hostPairTsSeen = true;
+                            hostPairSentTs = rep.lastPacketSentTimestamp;
+                        }
+                        if (typeof rep.lastPacketReceivedTimestamp === "number" && rep.lastPacketReceivedTimestamp > hostPairRecvTs) {
+                            hostPairTsSeen = true;
+                            hostPairRecvTs = rep.lastPacketReceivedTimestamp;
+                        }
+                    });
+                    updateConnCount();
+                }).catch(() => {});
+            } catch (e) {}
         }
 
         // État des candidats ICE d'un côté (lu via getStats — PeerJS tricke les
@@ -989,6 +1039,32 @@
                 });
             } catch (e) {}
             return tags;
+        }
+
+        // Idem candTypesFromStats mais avec les IP des candidats host en
+        // clair : « LAN 192.168.1.151,172.28.32.1 » — l'adresse DÉCIDE :
+        // 172.x = mauvaise interface, *.local = mDNS encore actif (les
+        // .local ne se résolvent pas de l'autre côté), 192.168.1.x = bon.
+        function candDispFromStats(stats, kind) {
+            const tags = [];
+            const seen = {};
+            const addrs = {};
+            try {
+                stats.forEach((rep) => {
+                    if (!rep || rep.type !== kind) return;
+                    const t = rep.candidateType || "";
+                    const addr = String(rep.address || rep.ip || "");
+                    let tag = "";
+                    if (t === "relay") tag = "relay";
+                    else if (t === "srflx") tag = "srflx";
+                    else if (t === "host") tag = addr.indexOf(".local") !== -1 ? "mDNS" : "LAN";
+                    else if (t) tag = t;
+                    if (!tag) return;
+                    if (!seen[tag]) { seen[tag] = 1; tags.push(tag); addrs[tag] = []; }
+                    if ((tag === "LAN" || tag === "mDNS") && addr && addrs[tag].indexOf(addr) === -1) addrs[tag].push(addr);
+                });
+            } catch (e) {}
+            return tags.map((tg) => (addrs[tg] && addrs[tg].length) ? tg + " " + addrs[tg].join(",") : tg).join("+");
         }
 
         // État des paires de candidats ICE — LE chiffre décisif de la
@@ -1126,6 +1202,18 @@
         // qu'une reprise/recharge a effacé les offres déjà reçues.
         let hostConnTotal = 0;
         let hostConnAllTime = 0;
+        // Diagnostics ICE de la vue HÔTE (v12) : la moitié du chemin, jamais
+        // mesurée jusqu'ici. Latchs monotones comme côté client : toutes les
+        // tentatives nourrissent, seule l'UI reste fraîche.
+        let hostPairBestOk = 0;
+        let hostPairBestTotal = 0;
+        let hostPairSt = { ok: 0, prog: 0, fail: 0, wait: 0 };
+        let hostPairStTotal = 0;
+        let hostPairBestSent = 0;
+        let hostPairBestRecv = 0;
+        let hostPairSentTs = 0;     // dernier paquet envoyé vu (max monotone)
+        let hostPairRecvTs = 0;     // dernier paquet reçu vu (max monotone)
+        let hostPairTsSeen = false; // le navigateur expose-t-il lastPacket* ?
         // Dernière erreur du peer hôte (badge « ⚠ ID pris »…) : explique
         // POURQUOI le peer a été recréé (boucle « code déjà pris », coupure
         // réseau, panne du broker…).
@@ -1202,6 +1290,34 @@
                     // Rafraîchit le badge 📡 immédiatement (sinon il n'apparaîtrait
                     // qu'au prochain envoi d'état, jamais venu sans joueur connecté)
                     updateConnCount();
+                    // Diagnostics ICE de la vue HÔTE (v12) : paires, octets et
+                    // horodatages de paquets — la moitié du chemin, jamais mesurée.
+                    // Le pc n'existe pas encore à l'événement "connection" (créé à
+                    // la réception de l'offre) : on réessaie quelques secondes.
+                    const attachHostIce = (tries) => {
+                        const hpc = conn.peerConnection;
+                        if (!hpc || !hpc.addEventListener) {
+                            if (tries > 0 && hostConnections.has(conn)) setTimeout(() => attachHostIce(tries - 1), 500);
+                            return;
+                        }
+                        try {
+                            hpc.addEventListener("iceconnectionstatechange", () => {
+                                if (!hostConnections.has(conn)) return;
+                                hostSampleIce(hpc, conn);
+                            });
+                        } catch (e) {}
+                        // Échantillonnage périodique : même piège que côté client,
+                        // les états et octets évoluent SANS événement de transport.
+                        const htick = () => {
+                            if (!hostConnections.has(conn) || hpc.connectionState === "closed") return;
+                            if (hpc.remoteDescription) {
+                                try { hpc.dispatchEvent(new Event("iceconnectionstatechange")); } catch (e) {}
+                            }
+                            setTimeout(htick, 3000);
+                        };
+                        setTimeout(htick, 3000);
+                    };
+                    attachHostIce(20);
                     conn.on("open", () => { updateConnCount(); });
                     conn.on("close", () => { updateConnCount(); });
                     conn.on("data", (msg) => {
@@ -1309,6 +1425,9 @@
                 let pairBestRecv = 0;   // octets reçus (monotone, toutes tentatives)
                 let pairSt = { ok: 0, prog: 0, fail: 0, wait: 0 }; // états du snapshot le plus complet
                 let pairStTotal = 0;
+                let pairSentTs = 0;     // dernier paquet envoyé vu (max monotone)
+                let pairRecvTs = 0;     // dernier paquet reçu vu (max monotone)
+                let pairTsSeen = false; // le navigateur expose-t-il lastPacket* ?
                 const pendingConns = new Set();
 
                 const closeQuietly = (c) => { try { c.close(); } catch (e) {} };
@@ -1433,11 +1552,11 @@
                                         // mesure jamais les vieilles pc qui ont
                                         // réellement envoyé des octets — et « envoi 0 »
                                         // resterait un mensonge de mesure.
-                                        const ours = candTypesFromStats(stats, "local-candidate");
-                                        let theirs = candTypesFromStats(stats, "remote-candidate");
+                                        const ours = candDispFromStats(stats, "local-candidate");
+                                        let theirs = candDispFromStats(stats, "remote-candidate");
                                         const hasAnswer = !!(pc.remoteDescription && pc.remoteDescription.sdp);
-                                        if (!theirs.length && hasAnswer) theirs = candTypesFromSdp(pc.remoteDescription.sdp);
-                                        if (theirs.length) bestRemoteTag = theirs.join("+");
+                                        if (!theirs && hasAnswer) theirs = candTypesFromSdp(pc.remoteDescription.sdp).join("+");
+                                        if (theirs) bestRemoteTag = theirs;
                                         // 3 cas distincts pour la capture :
                                         // « hôte aucune réponse » = l'offre n'est jamais
                                         // arrivée ; « hôte 0 candidat » = le hôte a répondu
@@ -1465,6 +1584,21 @@
                                         const pb = pairBytesFrom(stats);
                                         if (pb.sent > pairBestSent) pairBestSent = pb.sent;
                                         if (pb.recv > pairBestRecv) pairBestRecv = pb.recv;
+                                        // Horodatages de paquets : bytesSent ne compte
+                                        // peut-être que le payload (STUN exclu ?) —
+                                        // lastPacket* respire dès le premier STUN
+                                        // échangé. Max monotone = dernière activité vue.
+                                        stats.forEach((rep) => {
+                                            if (!rep || rep.type !== "candidate-pair") return;
+                                            if (typeof rep.lastPacketSentTimestamp === "number" && rep.lastPacketSentTimestamp > pairSentTs) {
+                                                pairTsSeen = true;
+                                                pairSentTs = rep.lastPacketSentTimestamp;
+                                            }
+                                            if (typeof rep.lastPacketReceivedTimestamp === "number" && rep.lastPacketReceivedTimestamp > pairRecvTs) {
+                                                pairTsSeen = true;
+                                                pairRecvTs = rep.lastPacketReceivedTimestamp;
+                                            }
+                                        });
                                         if (stale) return;   // l'UI reste à la tentative courante
                                         const pairPart = pairBestTotal ? " · paires " + pairBestOk + "/" + pairBestTotal : "";
                                         // États des paires : « (2 att) » = JAMAIS
@@ -1478,6 +1612,14 @@
                                         if (pairSt.wait) stBits.push(pairSt.wait + " att");
                                         const stPart = stBits.length ? " (" + stBits.join(" ") + ")" : "";
                                         const bytesPart = pairBestTotal ? " · envoi " + pairBestSent + " o / reçu " + pairBestRecv + " o" : "";
+                                        // « paq env 2s » = dernier paquet (STUN inclus)
+                                        // envoyé il y a 2 s. Si le compteur AGE sans
+                                        // jamais retomber à 0, rien ne circule vraiment.
+                                        let paqPart = "";
+                                        if (pairTsSeen && pairBestTotal) {
+                                            const ageOf = (t) => t > 0 ? Math.max(0, Math.round((Date.now() - t) / 1000)) + "s" : "—";
+                                            paqPart = " · paq env " + ageOf(pairSentTs) + " / reç " + ageOf(pairRecvTs);
+                                        }
                                         // Signaling/gathering anormaux = cause racine :
                                         // « sig have-remote-offer » = la réponse n'a
                                         // jamais été posée ; « gl gathering » = récolte
@@ -1492,7 +1634,7 @@
                                             rejPart = " · " + window.__btIceCandRejected + " rejets";
                                             if (window.__btIceCandFirstErr) rejPart += " (" + window.__btIceCandFirstErr + ")";
                                         }
-                                        lastCandInfo = " · nous " + (ours.join("+") || "?") + " → " + hostPart + pairPart + stPart + bytesPart + extraPart + rejPart;
+                                        lastCandInfo = " · nous " + (ours || "?") + " → " + hostPart + pairPart + stPart + bytesPart + paqPart + extraPart + rejPart;
                                         refreshIceStatus();
                                     }).catch(() => {});
                                 } catch (e) {}
