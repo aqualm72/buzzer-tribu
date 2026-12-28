@@ -738,15 +738,16 @@
             const label = document.getElementById("phone-mode-label");
             if (label) label.textContent = phoneOnlyMode ? "Écran masqué" : "Mode Mobile";
         }
-        function setConnectionStatus(label, colorClass = "bg-tribu-gold") {
+        function setConnectionStatus(label, colorClass = "bg-tribu-gold", detail) {
             const badgeText = document.getElementById("connection-text");
             const dot = document.querySelector("#connection-badge span");
+            // L'en-tête garde le label COURT (pas de débordement sur mobile)…
             if (badgeText) badgeText.textContent = label;
             if (dot) dot.className = "w-2 h-2 rounded-full " + colorClass;
-            // Miroir dans la bannière ⏳ : le badge d'en-tête se cache quand on
-            // scrolle sur mobile — ainsi UNE capture du lobby suffit au diagnostic.
+            // …la bannière ⏳ reçoit le détail complet (diagnostic) : une seule
+            // capture du lobby suffit alors à tout trancher.
             const waitingStatus = document.getElementById("lobby-waiting-status");
-            if (waitingStatus) waitingStatus.textContent = label;
+            if (waitingStatus) waitingStatus.textContent = detail ? label + detail : label;
         }
 
         // Badge « ouverts/reçus » — affiché côté hôte dans le lobby ET en partie.
@@ -768,6 +769,31 @@
                 lobby.classList.toggle("hidden", !isRealHost);
                 lobby.textContent = text;
             }
+        }
+
+        // État des candidats ICE d'un côté (lu via getStats — PeerJS tricke les
+        // candidats, le SDP échangé n'en contient pas) :
+        // « LAN » = IP locale brute → direct possible sur le même routeur ;
+        // « mDNS » = IP masquée en .local (masquage Chrome par défaut) → la
+        // résolution .local échoue souvent entre PC et téléphone (pare-feu) ;
+        // « relay » = via TURN ; « srflx » = IP publique (STUN).
+        function candTagFromStats(stats, kind) {
+            let lan = 0, mdns = 0, srflx = 0, relay = 0;
+            try {
+                stats.forEach((rep) => {
+                    if (!rep || rep.type !== kind) return;
+                    const addr = String(rep.address || rep.ip || "");
+                    const t = rep.candidateType || "";
+                    if (t === "relay") relay++;
+                    else if (t === "srflx") srflx++;
+                    else if (t === "host") { if (addr.indexOf(".local") !== -1) mdns++; else lan++; }
+                });
+            } catch (e) {}
+            if (lan) return "LAN";
+            if (mdns) return "mDNS";
+            if (relay) return "relay";
+            if (srflx) return "srflx";
+            return "";
         }
 
         function setupBroadcastFallback(code) {
@@ -987,6 +1013,7 @@
                 let sawPeerUnavailable = false;
                 let lastIceState = "";
                 let sawIceFailed = false;
+                let lastCandInfo = "";
                 const pendingConns = new Set();
 
                 const closeQuietly = (c) => { try { c.close(); } catch (e) {} };
@@ -996,19 +1023,32 @@
                 const fail = () => {
                     if (failed || isStale() || connected) return;
                     failed = true;
-                    // Diagnostic précis : « Hôte introuvable » (broker ne connaît
-                    // pas le salon) vs « P2P bloqué » (ICE/WebRTC en échec)
+                    // Diagnostic en 3 états pour trancher d'une seule capture :
+                    // 1. ICE en échec → réseau/TURN bloqué
+                    // 2. peer-unavailable → le broker ne connaît PAS le salon
+                    //    (page hôte fermée/figée, enregistrée « P2P Actif » à tort)
+                    // 3. sinon → offre routée mais aucune réponse (hôte figé
+                    //    APRÈS l'enregistrement, ou WebRTC muet côté hôte)
                     if (sawIceFailed) {
-                        setConnectionStatus("P2P bloqué (pare-feu/réseau)", "bg-red-400");
+                        setConnectionStatus("P2P bloqué", "bg-red-400",
+                            " (pare-feu/réseau)" + lastCandInfo);
                         if (!failToastShown) {
                             failToastShown = true;
                             showToast("Connexion directe impossible (WebRTC bloqué) — nouvelles tentatives automatiques en cours.", "error");
                         }
-                    } else {
-                        setConnectionStatus("Hôte introuvable", "bg-red-400");
+                    } else if (sawPeerUnavailable) {
+                        setConnectionStatus("Hôte introuvable", "bg-red-400",
+                            " (salon inconnu du broker)" + lastCandInfo);
                         if (!failToastShown) {
                             failToastShown = true;
-                            showToast("Hôte introuvable pour l'instant — nouvelles tentatives automatiques en cours.", "error");
+                            showToast("Le broker ne connaît pas ce salon — vérifie que la page hôte reste ouverte et au premier plan.", "error");
+                        }
+                    } else {
+                        setConnectionStatus("Hôte sans réponse", "bg-red-400",
+                            " — offre envoyée sans retour" + lastCandInfo);
+                        if (!failToastShown) {
+                            failToastShown = true;
+                            showToast("Offre envoyée mais aucune réponse de l'hôte — nouvelles tentatives automatiques en cours.", "error");
                         }
                     }
                     // On n'abandonne JAMAIS définitivement : l'hôte peut être
@@ -1052,16 +1092,22 @@
                         return;
                     }
                     attempts++;
-                    setConnectionStatus(
-                        "Connexion (" + attempts + "/" + maxAttempts + ")..." +
-                        (lastIceState ? " · ICE " + lastIceState : ""),
-                        "bg-tribu-gold"
-                    );
+                    const statusLabel = "Connexion (" + attempts + "/" + maxAttempts + ")..." +
+                        (lastIceState ? " · ICE " + lastIceState : "");
+                    setConnectionStatus(statusLabel, "bg-tribu-gold", lastCandInfo);
                     const conn = peer.connect(targetHostId, { reliable: true });
                     pendingConns.add(conn);
 
-                    // Suivi de l'état ICE : distingue « offre jamais routée » de
-                    // « WebRTC échoue entre les deux téléphones ».
+                    // Suivi de l'état ICE + origine des candidats (LAN/mDNS/relay) :
+                    // « ICE checking » = offre routée, réponse en cours ;
+                    // candidats « mDNS » = IPs locales masquées en .local (le
+                    // résolution échoue souvent PC↔téléphone) ; « LAN » = direct
+                    // tenté en clair → échec = pare-feu/isolation ; « relay » = TURN.
+                    const refreshIceStatus = () => {
+                        if (isStale() || connected || !lastIceState) return;
+                        const base = "Connexion (" + attempts + "/" + maxAttempts + ")… · ICE " + lastIceState;
+                        setConnectionStatus(base, sawIceFailed ? "bg-red-400" : "bg-tribu-gold", lastCandInfo);
+                    };
                     try {
                         const pc = conn.peerConnection;
                         if (pc && pc.addEventListener) {
@@ -1069,13 +1115,18 @@
                                 if (isStale() || connected) return;
                                 lastIceState = pc.iceConnectionState;
                                 if (lastIceState === "failed") sawIceFailed = true;
-                                // État ICE en direct dans le statut : « · ICE checking »
-                                // prouve que l'offre est routée mais la réponse tarde ;
-                                // « · ICE failed » = WebRTC bloqué (réseau/TURN)
-                                setConnectionStatus(
-                                    "Connexion (" + attempts + "/" + maxAttempts + ")… · ICE " + lastIceState,
-                                    sawIceFailed ? "bg-red-400" : "bg-tribu-gold"
-                                );
+                                refreshIceStatus();
+                                try {
+                                    pc.getStats().then((stats) => {
+                                        if (isStale() || connected) return;
+                                        const ours = candTagFromStats(stats, "local-candidate");
+                                        const theirs = candTagFromStats(stats, "remote-candidate");
+                                        lastCandInfo = (ours || theirs)
+                                            ? " · nous " + (ours || "?") + " → hôte " + (theirs || "?")
+                                            : "";
+                                        refreshIceStatus();
+                                    }).catch(() => {});
+                                } catch (e) {}
                             });
                         }
                     } catch (e) {}
