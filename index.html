@@ -700,7 +700,7 @@
         let isDemoMode = false;
         // Marqueur de version affiché à l'écran : permet de vérifier en un coup d'œil
         // que tous les téléphones tournent bien la dernière version déployée.
-        const APP_VERSION = "v9";
+        const APP_VERSION = "v10";
         let selectedAvatar = AVATARS[0];
         let phoneOnlyMode = false;
         let timerInterval = null;
@@ -1011,19 +1011,41 @@
             return { ok: ok, total: total };
         }
 
-        // Octets échangés sur les paires (cumul) : « envoi 0 » = aucune
-        // vérification n'est partie ; « envoi >0 / reçu 0 » = on envoie dans
-        // le vide — rien ne revient de l'autre appareil.
+        // Octets vus dans les stats (TOUS types confondus — robuste au cas
+        // où Chrome n'attribuerait pas les octets STUN aux paires) :
+        // « envoi 0 » = rien n'est jamais parti ; « envoi >0 / reçu 0 » =
+        // on envoie dans le vide — rien ne revient de l'autre appareil.
         function pairBytesFrom(stats) {
             let sent = 0, recv = 0;
             try {
                 stats.forEach((rep) => {
-                    if (!rep || rep.type !== "candidate-pair") return;
-                    sent += Number(rep.bytesSent) || 0;
-                    recv += Number(rep.bytesReceived) || 0;
+                    if (!rep) return;
+                    const s = Number(rep.bytesSent);
+                    const r = Number(rep.bytesReceived);
+                    if (s > 0) sent += s;
+                    if (r > 0) recv += r;
                 });
             } catch (e) {}
             return { sent: sent, recv: recv };
+        }
+
+        // Répartition des états des paires : « (2 att) » = paires en attente
+        // = JAMAIS vérifiées ; « (2 échec) » = vérifiées mais sans aucune
+        // réponse. La distinction tranche « jamais envoyé » vs « envoyé
+        // dans le vide ».
+        function pairStateCounts(stats) {
+            const c = { ok: 0, prog: 0, fail: 0, wait: 0 };
+            try {
+                stats.forEach((rep) => {
+                    if (!rep || rep.type !== "candidate-pair") return;
+                    const s = rep.state;
+                    if (s === "succeeded") c.ok++;
+                    else if (s === "in-progress") c.prog++;
+                    else if (s === "failed") c.fail++;
+                    else if (s === "waiting" || s === "frozen") c.wait++;
+                });
+            } catch (e) {}
+            return c;
         }
 
         function setupBroadcastFallback(code) {
@@ -1287,8 +1309,10 @@
                 // effacer une réussite transitoire de pair.
                 let pairBestOk = 0;
                 let pairBestTotal = 0;
-                let pairBestSent = 0;   // octets envoyés (cumul paires, monotone)
-                let pairBestRecv = 0;   // octets reçus (cumul paires, monotone)
+                let pairBestSent = 0;   // octets envoyés (monotone, toutes tentatives)
+                let pairBestRecv = 0;   // octets reçus (monotone, toutes tentatives)
+                let pairSt = { ok: 0, prog: 0, fail: 0, wait: 0 }; // états du snapshot le plus complet
+                let pairStTotal = 0;
                 const pendingConns = new Set();
 
                 const closeQuietly = (c) => { try { c.close(); } catch (e) {} };
@@ -1397,14 +1421,22 @@
                         const pc = conn.peerConnection;
                         if (pc && pc.addEventListener) {
                             pc.addEventListener("iceconnectionstatechange", () => {
-                                if (isStale() || connected) return;
-                                lastIceState = pc.iceConnectionState;
+                                if (connected) return;
+                                const stale = isStale();
                                 everAnswered = true; // un événement ICE implique une réponse distante
-                                if (lastIceState === "failed") sawIceFailed = true;
-                                refreshIceStatus();
+                                if (!stale) {
+                                    lastIceState = pc.iceConnectionState;
+                                    if (lastIceState === "failed") sawIceFailed = true;
+                                    refreshIceStatus();
+                                }
                                 try {
                                     pc.getStats().then((stats) => {
-                                        if (isStale() || connected) return;
+                                        if (connected) return;
+                                        // Les LATCHS se nourrissent de TOUTES les
+                                        // tentatives (même remplacées) : sinon on ne
+                                        // mesure jamais les vieilles pc qui ont
+                                        // réellement envoyé des octets — et « envoi 0 »
+                                        // resterait un mensonge de mesure.
                                         const ours = candTypesFromStats(stats, "local-candidate");
                                         let theirs = candTypesFromStats(stats, "remote-candidate");
                                         const hasAnswer = !!(pc.remoteDescription && pc.remoteDescription.sdp);
@@ -1427,7 +1459,9 @@
                                             pairBestOk = ps.ok;
                                             pairBestTotal = ps.total;
                                         }
-                                        const pairPart = pairBestTotal ? " · paires " + pairBestOk + "/" + pairBestTotal : "";
+                                        const stc = pairStateCounts(stats);
+                                        const stTotal = stc.ok + stc.prog + stc.fail + stc.wait;
+                                        if (stTotal >= pairStTotal) { pairSt = stc; pairStTotal = stTotal; }
                                         // Octets ICE : « envoi 0 » = l'agent n'envoie
                                         // même pas de vérifications ; « envoi >0,
                                         // reçu 0 » = on envoie dans le vide (rien ne
@@ -1435,7 +1469,26 @@
                                         const pb = pairBytesFrom(stats);
                                         if (pb.sent > pairBestSent) pairBestSent = pb.sent;
                                         if (pb.recv > pairBestRecv) pairBestRecv = pb.recv;
+                                        if (stale) return;   // l'UI reste à la tentative courante
+                                        const pairPart = pairBestTotal ? " · paires " + pairBestOk + "/" + pairBestTotal : "";
+                                        // États des paires : « (2 att) » = JAMAIS
+                                        // vérifiées ; « (2 échec) » = vérifiées sans
+                                        // aucune réponse. La distinction tranche
+                                        // « jamais envoyé » vs « envoyé dans le vide ».
+                                        const stBits = [];
+                                        if (pairSt.ok) stBits.push(pairSt.ok + " ok");
+                                        if (pairSt.prog) stBits.push(pairSt.prog + " cours");
+                                        if (pairSt.fail) stBits.push(pairSt.fail + " échec");
+                                        if (pairSt.wait) stBits.push(pairSt.wait + " att");
+                                        const stPart = stBits.length ? " (" + stBits.join(" ") + ")" : "";
                                         const bytesPart = pairBestTotal ? " · envoi " + pairBestSent + " o / reçu " + pairBestRecv + " o" : "";
+                                        // Signaling/gathering anormaux = cause racine :
+                                        // « sig have-remote-offer » = la réponse n'a
+                                        // jamais été posée ; « gl gathering » = récolte
+                                        // bloquée (TURN mort qui ne répond jamais).
+                                        let extraPart = "";
+                                        if (pc.signalingState && pc.signalingState !== "stable") extraPart += " · sig " + pc.signalingState;
+                                        if (pc.iceGatheringState && pc.iceGatheringState !== "complete") extraPart += " · gl " + pc.iceGatheringState;
                                         // Candidats refusés par le navigateur (PeerJS
                                         // les avale en silence) : les montrer aussi.
                                         let rejPart = "";
@@ -1443,7 +1496,7 @@
                                             rejPart = " · " + window.__btIceCandRejected + " rejets";
                                             if (window.__btIceCandFirstErr) rejPart += " (" + window.__btIceCandFirstErr + ")";
                                         }
-                                        lastCandInfo = " · nous " + (ours.join("+") || "?") + " → " + hostPart + pairPart + bytesPart + rejPart;
+                                        lastCandInfo = " · nous " + (ours.join("+") || "?") + " → " + hostPart + pairPart + stPart + bytesPart + extraPart + rejPart;
                                         refreshIceStatus();
                                     }).catch(() => {});
                                 } catch (e) {}
