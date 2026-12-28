@@ -211,7 +211,7 @@
             <div id="lobby-waiting" class="hidden bg-amber-500/15 border border-amber-400/40 text-amber-100 rounded-2xl p-3.5 text-sm text-center font-semibold">
                 ⏳ En attente de la connexion à l'hôte… Si ça dure, vérifie que le salon a bien été créé sur l'appareil hôte.
                 <span id="lobby-waiting-code" class="block mt-1.5 text-xs font-normal text-amber-200/90">Salon cherché : —</span>
-                <span id="lobby-waiting-status" class="block mt-1 text-xs font-normal text-amber-200/90">Connexion au serveur…</span>
+                <span id="lobby-waiting-status" class="block mt-1 text-xs font-normal text-amber-200/90 break-words">Connexion au serveur…</span>
                 <button id="btn-waiting-retry" type="button" class="mt-2.5 px-4 py-1.5 rounded-xl bg-amber-400 text-amber-950 text-xs font-bold hover:bg-amber-300 transition">🔄 Réessayer</button>
             </div>
 
@@ -700,7 +700,7 @@
         let isDemoMode = false;
         // Marqueur de version affiché à l'écran : permet de vérifier en un coup d'œil
         // que tous les téléphones tournent bien la dernière version déployée.
-        const APP_VERSION = "v14";
+        const APP_VERSION = "v15";
         let selectedAvatar = AVATARS[0];
         let phoneOnlyMode = false;
         let timerInterval = null;
@@ -1487,6 +1487,7 @@
                 let pairSentTs = 0;     // dernier paquet envoyé vu (max monotone)
                 let pairRecvTs = 0;     // dernier paquet reçu vu (max monotone)
                 let pairTsSeen = false; // le navigateur expose-t-il lastPacket* ?
+                let pairDetailLatch = ""; // dernier détail de paires non vide (v15)
                 const pendingConns = new Set();
 
                 const closeQuietly = (c) => { try { c.close(); } catch (e) {} };
@@ -1676,7 +1677,11 @@
                                         // un endpoint exotique (0.0.0.0, IPv6, srflx seul)
                                         // expliquerait l'échec sans réponse.
                                         const paireTxt = pairDetailFrom(stats, window.__btIceCandLanAddr || "");
-                                        const pairePart = paireTxt ? " · paire " + paireTxt : "";
+                                        // Latch : le snapshot du fail() vient d'un pc
+                                        // frais (0 paire) — sans ça, le détail disparaît
+                                        // de la bannière exactement au moment clé.
+                                        if (paireTxt) pairDetailLatch = paireTxt;
+                                        const pairePart = pairDetailLatch ? " · paire " + pairDetailLatch : "";
                                         const bytesPart = pairBestTotal ? " · envoi " + pairBestSent + " o / reçu " + pairBestRecv + " o" : "";
                                         // « paq env 2s » = dernier paquet (STUN inclus)
                                         // envoyé il y a 2 s. Si le compteur AGE sans
