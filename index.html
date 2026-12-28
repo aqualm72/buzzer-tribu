@@ -674,7 +674,7 @@
         let isDemoMode = false;
         // Marqueur de version affiché à l'écran : permet de vérifier en un coup d'œil
         // que tous les téléphones tournent bien la dernière version déployée.
-        const APP_VERSION = "v6";
+        const APP_VERSION = "v7";
         let selectedAvatar = AVATARS[0];
         let phoneOnlyMode = false;
         let timerInterval = null;
@@ -958,7 +958,9 @@
         // capture : « paires 0/14 » = aucune vérification n'a abouti (les
         // paquets ne circulent pas : pare-feu ou isolation réseau) ;
         // « paires 3/14 » = le direct passe mais le lien n'ouvre pas
-        // (handshake DTLS/SCTP bloqué en cours de flux).
+        // (handshake DTLS/SCTP bloqué en cours de flux). On compte aussi
+        // les paires « waiting » (formées mais pas encore vérifiées) :
+        // elles prouvent que les candidats des deux côtés coexistent.
         function pairStatsFrom(stats) {
             let total = 0, ok = 0;
             try {
@@ -966,7 +968,7 @@
                     if (!rep || rep.type !== "candidate-pair") return;
                     const s = rep.state;
                     if (s === "succeeded") { ok++; total++; }
-                    else if (s === "in-progress" || s === "failed") total++;
+                    else if (s === "in-progress" || s === "failed" || s === "waiting" || s === "frozen") total++;
                 });
             } catch (e) {}
             return { ok: ok, total: total };
@@ -1226,6 +1228,11 @@
                 // après la mort d'un pc — on n'oublie jamais qu'un candidat a été
                 // reçu de l'hôte).
                 let bestRemoteTag = "";
+                // Mémoire des paires ICE : la mesure peut tomber sur un pc tout
+                // neuf qui n'a encore aucune paire — sans le latch, « paires »
+                // disparaîtrait du bandeau au pire moment. On garde la dernière
+                // valeur non nulle vue.
+                let pairInfoCache = "";
                 const pendingConns = new Set();
 
                 const closeQuietly = (c) => { try { c.close(); } catch (e) {} };
@@ -1359,7 +1366,8 @@
                                         else hostPart = "hôte aucune réponse";
                                         // LE chiffre décisif : les paires de candidats.
                                         const ps = pairStatsFrom(stats);
-                                        const pairPart = ps.total ? " · paires " + ps.ok + "/" + ps.total : "";
+                                        if (ps.total) pairInfoCache = " · paires " + ps.ok + "/" + ps.total;
+                                        const pairPart = pairInfoCache;
                                         lastCandInfo = " · nous " + (ours.join("+") || "?") + " → " + hostPart + pairPart;
                                         refreshIceStatus();
                                     }).catch(() => {});
