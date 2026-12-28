@@ -431,6 +431,21 @@
             // « 0 cand. » = les candidats du téléphone n'atteignent jamais
             // l'ICE de l'hôte (le blocage est ENTRANT côté hôte).
             window.__btIceCandAdded = 0;
+            window.__btIceCandTypes = [];   // types vus : LAN/srflx/relay/mDNS
+            const btNoteCand = function (cand) {
+                window.__btIceCandAdded++;
+                try {
+                    const s = String((cand && cand.candidate) || "");
+                    const typ = (s.match(/\btyp\s+(\w+)/) || [])[1] || "";
+                    const addr = s.split(" ")[4] || "";
+                    let tag = "";
+                    if (typ === "relay") tag = "relay";
+                    else if (typ === "srflx") tag = "srflx";
+                    else if (typ === "host") tag = addr.indexOf(".local") !== -1 ? "mDNS" : "LAN";
+                    else if (typ) tag = typ;
+                    if (tag && window.__btIceCandTypes.indexOf(tag) === -1) window.__btIceCandTypes.push(tag);
+                } catch (e) {}
+            };
             const queues = new WeakMap();   // pc → candidats en attente
             const origAdd = RTCPeerConnection.prototype.addIceCandidate;
             const origSetRemote = RTCPeerConnection.prototype.setRemoteDescription;
@@ -441,7 +456,7 @@
                     if (cand) q.push(cand);   // le null = fin de candidats, inutile
                     return Promise.resolve();
                 }
-                if (cand) window.__btIceCandAdded++;
+                if (cand) btNoteCand(cand);
                 return origAdd.call(this, cand);
             };
             RTCPeerConnection.prototype.setRemoteDescription = function (desc) {
@@ -451,7 +466,7 @@
                     if (q && q.length) {
                         queues.delete(pc);
                         for (const c of q) {
-                            window.__btIceCandAdded++;
+                            if (c) btNoteCand(c);
                             try {
                                 const p = origAdd.call(pc, c);
                                 if (p && typeof p.catch === "function") p.catch(function () {});
@@ -659,7 +674,7 @@
         let isDemoMode = false;
         // Marqueur de version affiché à l'écran : permet de vérifier en un coup d'œil
         // que tous les téléphones tournent bien la dernière version déployée.
-        const APP_VERSION = "v5";
+        const APP_VERSION = "v6";
         let selectedAvatar = AVATARS[0];
         let phoneOnlyMode = false;
         let timerInterval = null;
@@ -822,7 +837,12 @@
             // « 0/13 · 0 cand. » = les candidats du téléphone n'atteignent
             // jamais l'hôte (problème entrant : pare-feu/avant que l'hôte
             // ne les reçoive), « · N cand. » avec N>0 = l'hôte LES A.
-            if (hostConnAttempts > 0) text += " · " + (window.__btIceCandAdded || 0) + " cand.";
+            if (hostConnAttempts > 0) {
+                let candPart = " · " + (window.__btIceCandAdded || 0) + " cand.";
+                const candTypes = (window.__btIceCandTypes || []).join("+");
+                if (candTypes) candPart += " (" + candTypes + ")";
+                text += candPart;
+            }
             if (lastHostPeerError) {
                 const errLabels = {
                     "unavailable-id": "ID pris", "network": "réseau", "server-error": "serveur",
@@ -888,6 +908,68 @@
             if (relay) return "relay";
             if (srflx) return "srflx";
             return "";
+        }
+
+        // Tous les types de candidats présents (la liste, pas seulement le
+        // meilleur) : « nous LAN+srflx → hôte LAN+relay » — on voit notam-
+        // ment si des candidats RELAY (TURN) existent : sans eux, si le
+        // direct est bloqué, aucune chance d'aboutir.
+        function candTypesFromStats(stats, kind) {
+            const tags = [];
+            const seen = {};
+            try {
+                stats.forEach((rep) => {
+                    if (!rep || rep.type !== kind) return;
+                    const t = rep.candidateType || "";
+                    const addr = String(rep.address || rep.ip || "");
+                    let tag = "";
+                    if (t === "relay") tag = "relay";
+                    else if (t === "srflx") tag = "srflx";
+                    else if (t === "host") tag = addr.indexOf(".local") !== -1 ? "mDNS" : "LAN";
+                    else if (t) tag = t;
+                    if (tag && !seen[tag]) { seen[tag] = 1; tags.push(tag); }
+                });
+            } catch (e) {}
+            return tags;
+        }
+
+        // Idem à partir d'un SDP (candidats embarqués dans la description).
+        function candTypesFromSdp(sdp) {
+            const tags = [];
+            const seen = {};
+            try {
+                String(sdp || "").split("\r\n").forEach((l) => {
+                    if (l.indexOf("a=candidate:") !== 0) return;
+                    const p = l.split(" ");
+                    const addr = p[4] || "";
+                    const t = p[7] || "";
+                    let tag = "";
+                    if (t === "relay") tag = "relay";
+                    else if (t === "srflx") tag = "srflx";
+                    else if (t === "host") tag = addr.indexOf(".local") !== -1 ? "mDNS" : "LAN";
+                    else if (t) tag = t;
+                    if (tag && !seen[tag]) { seen[tag] = 1; tags.push(tag); }
+                });
+            } catch (e) {}
+            return tags;
+        }
+
+        // État des paires de candidats ICE — LE chiffre décisif de la
+        // capture : « paires 0/14 » = aucune vérification n'a abouti (les
+        // paquets ne circulent pas : pare-feu ou isolation réseau) ;
+        // « paires 3/14 » = le direct passe mais le lien n'ouvre pas
+        // (handshake DTLS/SCTP bloqué en cours de flux).
+        function pairStatsFrom(stats) {
+            let total = 0, ok = 0;
+            try {
+                stats.forEach((rep) => {
+                    if (!rep || rep.type !== "candidate-pair") return;
+                    const s = rep.state;
+                    if (s === "succeeded") { ok++; total++; }
+                    else if (s === "in-progress" || s === "failed") total++;
+                });
+            } catch (e) {}
+            return { ok: ok, total: total };
         }
 
         function setupBroadcastFallback(code) {
@@ -1260,11 +1342,11 @@
                                 try {
                                     pc.getStats().then((stats) => {
                                         if (isStale() || connected) return;
-                                        const ours = candTagFromStats(stats, "local-candidate");
-                                        let theirs = candTagFromStats(stats, "remote-candidate");
+                                        const ours = candTypesFromStats(stats, "local-candidate");
+                                        let theirs = candTypesFromStats(stats, "remote-candidate");
                                         const hasAnswer = !!(pc.remoteDescription && pc.remoteDescription.sdp);
-                                        if (!theirs && hasAnswer) theirs = candTagFromSdp(pc.remoteDescription.sdp);
-                                        if (theirs) bestRemoteTag = theirs;
+                                        if (!theirs.length && hasAnswer) theirs = candTypesFromSdp(pc.remoteDescription.sdp);
+                                        if (theirs.length) bestRemoteTag = theirs.join("+");
                                         // 3 cas distincts pour la capture :
                                         // « hôte aucune réponse » = l'offre n'est jamais
                                         // arrivée ; « hôte 0 candidat » = le hôte a répondu
@@ -1275,7 +1357,10 @@
                                         if (bestRemoteTag) hostPart = "hôte " + bestRemoteTag;
                                         else if (hasAnswer) hostPart = "hôte 0 candidat";
                                         else hostPart = "hôte aucune réponse";
-                                        lastCandInfo = " · nous " + (ours || "?") + " → " + hostPart;
+                                        // LE chiffre décisif : les paires de candidats.
+                                        const ps = pairStatsFrom(stats);
+                                        const pairPart = ps.total ? " · paires " + ps.ok + "/" + ps.total : "";
+                                        lastCandInfo = " · nous " + (ours.join("+") || "?") + " → " + hostPart + pairPart;
                                         refreshIceStatus();
                                     }).catch(() => {});
                                 } catch (e) {}
