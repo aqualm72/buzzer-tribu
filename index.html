@@ -700,7 +700,7 @@
         let isDemoMode = false;
         // Marqueur de version affiché à l'écran : permet de vérifier en un coup d'œil
         // que tous les téléphones tournent bien la dernière version déployée.
-        const APP_VERSION = "v13";
+        const APP_VERSION = "v14";
         let selectedAvatar = AVATARS[0];
         let phoneOnlyMode = false;
         let timerInterval = null;
@@ -1142,14 +1142,15 @@
             return a;
         }
 
-        // Détail des paires (les 2 plus actives d'abord) :
-        // « 192.168.1.84→192.168.1.151 cours » — les EXTRÉMITÉS réellement
-        // vérifiées. Un endpoint exotique (0.0.0.0, IPv6, srflx seul)
-        // explique l'échec ; les bonnes IP en cours = le direct est tenté
-        // et la réponse ne revient pas (réseau/pare-feu). L'IP distante
-        // vient du stats ; si le navigateur ne l'expose pas (remote-
-        // candidates parfois sans address), on retombe sur l'IP LAN
-        // capturée à l'ajout du candidat (file ICE).
+        // Détail des paires (les plus actives d'abord, 3 max) :
+        // « 192.168.1.84:54321→192.168.1.151:60123 cours » — les EXTRÉMITÉS
+        // (IP + PORT) réellement vérifiées. Un port faussé (0, 9) ou un
+        // endpoint exotique (0.0.0.0, IPv6, srflx seul) explique l'échec ;
+        // les bonnes IP:ports en cours = le direct est tenté et la réponse
+        // ne revient pas (réseau/pare-feu). L'IP distante vient du stats ;
+        // si le navigateur ne l'expose pas (remote-candidates parfois sans
+        // address), on retombe sur l'IP LAN capturée à l'ajout du candidat
+        // (file ICE — sans port, l'extrémité reste alors approximate).
         function pairDetailFrom(stats, fallbackRemote) {
             const cands = {};
             try {
@@ -1160,6 +1161,7 @@
             } catch (e) {}
             const order = { succeeded: 0, "in-progress": 1, failed: 2, waiting: 3, frozen: 4 };
             const short = { succeeded: "ok", "in-progress": "cours", failed: "échec", waiting: "att", frozen: "gel" };
+            const fmtEp = (ip, port) => epIp(ip) + (port ? ":" + port : "");
             const rows = [];
             try {
                 stats.forEach((rep) => {
@@ -1171,13 +1173,13 @@
                     const s = String(rep.state || "");
                     rows.push({
                         s: s,
-                        txt: epIp(la) + "→" + epIp(ra) + " " + (short[s] || s || "?"),
+                        txt: fmtEp(la, lc.port) + "→" + fmtEp(ra, rc.port) + " " + (short[s] || s || "?"),
                         o: order[s] === undefined ? 9 : order[s]
                     });
                 });
             } catch (e) {}
             rows.sort((a, b) => a.o - b.o);
-            return rows.slice(0, 2).map((r) => r.txt).join(" + ");
+            return rows.slice(0, 3).map((r) => r.txt).join(" + ");
         }
 
         function setupBroadcastFallback(code) {
