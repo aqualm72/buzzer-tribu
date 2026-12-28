@@ -758,7 +758,20 @@
             const isRealHost = !!(roomState && roomState.hostId === currentUserId && !roomState.isDemo);
             let openConns = 0;
             hostConnections.forEach((c) => { if (c.open) openConns++; });
-            const text = "📡 " + openConns + "/" + hostConnAttempts;
+            const text0 = "📡 " + openConns + "/" + hostConnAttempts;
+            let text = text0;
+            // Preuve d'effacement : des offres ont été reçues MAIS le compteur
+            // courant est à 0 → une reprise du peer ou un rechargement a tout
+            // remis à zéro (et tué la connexion en cours côté client).
+            if (hostConnAllTime > hostConnAttempts) text += " · " + hostConnAllTime + " reçus";
+            if (lastHostPeerError) {
+                const errLabels = {
+                    "unavailable-id": "ID pris", "network": "réseau", "server-error": "serveur",
+                    "socket-error": "socket", "browser-incompatible": "navigateur",
+                    "invalid-key": "clé API", "peer-unavailable": "pair absent", "webrtc": "WebRTC"
+                };
+                text += " ⚠ " + (errLabels[lastHostPeerError] || lastHostPeerError);
+            }
             const header = document.getElementById("header-conn-count");
             if (header) {
                 header.classList.toggle("hidden", !isRealHost);
@@ -784,6 +797,28 @@
                     if (!rep || rep.type !== kind) return;
                     const addr = String(rep.address || rep.ip || "");
                     const t = rep.candidateType || "";
+                    if (t === "relay") relay++;
+                    else if (t === "srflx") srflx++;
+                    else if (t === "host") { if (addr.indexOf(".local") !== -1) mdns++; else lan++; }
+                });
+            } catch (e) {}
+            if (lan) return "LAN";
+            if (mdns) return "mDNS";
+            if (relay) return "relay";
+            if (srflx) return "srflx";
+            return "";
+        }
+
+        // Variante pour le SDP d'une description distante (certains navigateurs
+        // embarquent les candidats directement dans l'offre/réponse reçue).
+        function candTagFromSdp(sdp) {
+            let lan = 0, mdns = 0, srflx = 0, relay = 0;
+            try {
+                String(sdp || "").split("\r\n").forEach((l) => {
+                    if (l.indexOf("a=candidate:") !== 0) return;
+                    const p = l.split(" ");
+                    const addr = p[4] || "";
+                    const t = p[7] || "";
                     if (t === "relay") relay++;
                     else if (t === "srflx") srflx++;
                     else if (t === "host") { if (addr.indexOf(".local") !== -1) mdns++; else lan++; }
@@ -867,11 +902,25 @@
         // « 📡 0/3 » = le broker route mais le WebRTC échoue ; « 0/0 » = les
         // offres n'arrivent jamais (page hôte figée ou périmée).
         let hostConnAttempts = 0;
+        // Cumuls de diagnostic : total depuis le chargement de la page (jamais
+        // remis à zéro par une reprise du peer) et total y compris avant un
+        // RECHARGEMENT de l'onglet (sessionStorage) — si le badge affiche
+        // « · 3 reçus » alors que le compteur courant est à 0, c'est la preuve
+        // qu'une reprise/recharge a effacé les offres déjà reçues.
+        let hostConnTotal = 0;
+        let hostConnAllTime = 0;
+        // Dernière erreur du peer hôte (badge « ⚠ ID pris »…) : explique
+        // POURQUOI le peer a été recréé (boucle « code déjà pris », coupure
+        // réseau, panne du broker…).
+        let lastHostPeerError = "";
 
         function initPeerHost(code) {
             cleanupPeer();
             shuttingDown = false;
             hostConnAttempts = 0;
+            try {
+                hostConnAllTime = parseInt(sessionStorage.getItem("bt_offers_" + String(code).toLowerCase()) || "0", 10) || 0;
+            } catch (e) { hostConnAllTime = 0; }
             setupBroadcastFallback(code);
             if (typeof Peer === "undefined") {
                 setConnectionStatus("Local / Onglets", "bg-tribu-gold");
@@ -905,6 +954,7 @@
                 peer.on("open", () => {
                     hostOpened = true;
                     setConnectionStatus("P2P Actif (" + code + ")", "bg-tribu-teal");
+                    updateConnCount(); // rafraîchit 📡 après (ré)enregistrement
                     if (!salonAnnonce) {
                         salonAnnonce = true;
                         showToast("Salon " + code + " prêt ! Les joueurs peuvent rejoindre.", "success");
@@ -926,6 +976,11 @@
                 });
                 peer.on("connection", (conn) => {
                     hostConnAttempts++;
+                    hostConnTotal++;
+                    hostConnAllTime++;
+                    try {
+                        sessionStorage.setItem("bt_offers_" + String((roomState && roomState.code) || currentRoomCode || "").toLowerCase(), String(hostConnAllTime));
+                    } catch (e) {}
                     hostConnections.add(conn);
                     // Rafraîchit le badge 📡 immédiatement (sinon il n'apparaîtrait
                     // qu'au prochain envoi d'état, jamais venu sans joueur connecté)
@@ -956,6 +1011,8 @@
                     });
                 });
                 peer.on("error", (err) => {
+                    lastHostPeerError = (err && err.type) ? err.type : "?";
+                    updateConnCount(); // affiche « ⚠ … » + compteurs remis à zéro
                     if (err && err.type === "unavailable-id") {
                         setConnectionStatus("Code déjà pris", "bg-red-400");
                         if (Date.now() - hostUnavailableToastAt > 15000) {
@@ -1014,6 +1071,10 @@
                 let lastIceState = "";
                 let sawIceFailed = false;
                 let lastCandInfo = "";
+                // Mémoire du meilleur tag distant vu (les stats peuvent se vider
+                // après la mort d'un pc — on n'oublie jamais qu'un candidat a été
+                // reçu de l'hôte).
+                let bestRemoteTag = "";
                 const pendingConns = new Set();
 
                 const closeQuietly = (c) => { try { c.close(); } catch (e) {} };
@@ -1120,10 +1181,21 @@
                                     pc.getStats().then((stats) => {
                                         if (isStale() || connected) return;
                                         const ours = candTagFromStats(stats, "local-candidate");
-                                        const theirs = candTagFromStats(stats, "remote-candidate");
-                                        lastCandInfo = (ours || theirs)
-                                            ? " · nous " + (ours || "?") + " → hôte " + (theirs || "?")
-                                            : "";
+                                        let theirs = candTagFromStats(stats, "remote-candidate");
+                                        const hasAnswer = !!(pc.remoteDescription && pc.remoteDescription.sdp);
+                                        if (!theirs && hasAnswer) theirs = candTagFromSdp(pc.remoteDescription.sdp);
+                                        if (theirs) bestRemoteTag = theirs;
+                                        // 3 cas distincts pour la capture :
+                                        // « hôte aucune réponse » = l'offre n'est jamais
+                                        // arrivée ; « hôte 0 candidat » = le hôte a répondu
+                                        // puis n'a jamais envoyé ses candidats (détruit/
+                                        // rechargé aussitôt) ; « hôte LAN/mDNS/… » = candidats
+                                        // bien reçus.
+                                        let hostPart;
+                                        if (bestRemoteTag) hostPart = "hôte " + bestRemoteTag;
+                                        else if (hasAnswer) hostPart = "hôte 0 candidat";
+                                        else hostPart = "hôte aucune réponse";
+                                        lastCandInfo = " · nous " + (ours || "?") + " → " + hostPart;
                                         refreshIceStatus();
                                     }).catch(() => {});
                                 } catch (e) {}
