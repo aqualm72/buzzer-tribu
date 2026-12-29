@@ -108,7 +108,7 @@
                 ⚡
             </div>
             <div>
-                <h1 class="font-display font-bold text-xl leading-none text-white">Buzzer <span class="text-tribu-gold">Tribu</span></h1>
+                <h1 class="font-display font-bold text-xl leading-none text-white">Buzzer <span class="text-tribu-gold">Tribu</span><span class="ml-1.5 text-[9px] font-normal tracking-wide text-white/35 align-middle">build par Seb</span></h1>
                 <p class="text-[11px] text-purple-200/70 leading-tight">Quiz buzzer temps réel</p>
             </div>
         </div>
@@ -330,6 +330,12 @@
                         <p id="buzzer-status-hint" class="text-xs sm:text-sm text-purple-200/80 text-center">
                             Tape sur le buzzer ou Espace !
                         </p>
+                        <!-- Hôte seul : passer la question quand personne ne trouve -->
+                        <div id="host-skip-control" class="hidden pt-1">
+                            <button id="btn-host-skip" type="button" class="px-4 py-2 rounded-xl bg-purple-500/20 hover:bg-purple-500/35 border border-purple-400/40 text-purple-200 text-xs font-bold transition">
+                                ⏭ Passer la question
+                            </button>
+                        </div>
                         <!-- En mode Démo 2 joueurs -->
                         <div id="demo-local-controls" class="hidden flex items-center gap-3 pt-1">
                             <button id="btn-demo-buzz-p2" class="px-4 py-2 rounded-xl bg-tribu-gold/20 hover:bg-tribu-gold/30 border border-tribu-gold/40 text-tribu-gold text-xs font-semibold transition">
@@ -700,7 +706,7 @@
         let isDemoMode = false;
         // Marqueur de version affiché à l'écran : permet de vérifier en un coup d'œil
         // que tous les téléphones tournent bien la dernière version déployée.
-        const APP_VERSION = "v15";
+        const APP_VERSION = "v16";
         let selectedAvatar = AVATARS[0];
         let phoneOnlyMode = false;
         let timerInterval = null;
@@ -723,9 +729,12 @@
             if (!fx || !fx.ts || fx.ts === lastPlayedFxTs) return;
             lastPlayedFxTs = fx.ts;
             if (fx.type === "buzz") {
-                SFX.buzz();
-                // Le téléphone qui a buzzé a déjà vibré localement
-                if (fx.by !== currentUserId) vibratePhone([40, 30, 60]);
+                // Le buzz de CET appareil a déjà joué au clic (buzz()),
+                // on n'en joue pas deux fois à l'écho.
+                if (fx.by !== currentUserId) {
+                    SFX.buzz();
+                    vibratePhone([40, 30, 60]);
+                }
             } else if (fx.type === "correct") {
                 SFX.correct();
                 vibratePhone([80, 50, 120]);
@@ -1957,7 +1966,9 @@
                     badge.className = "text-2xl font-display font-bold text-tribu-teal";
                 } else {
                     sReveal.className = "w-full max-w-lg rounded-2xl p-5 border border-red-400/40 bg-red-500/15 text-center space-y-2 animate-pop";
-                    badge.innerHTML = info.reason === "all_locked" ? "😅 Personne n'a trouvé !" : "😅 Tout le monde a passé son tour !";
+                    badge.innerHTML = info.reason === "skipped"
+                        ? "⏭️ Question passée par l'hôte !"
+                        : (info.reason === "all_locked" ? "😅 Personne n'a trouvé !" : "😅 Tout le monde a passé son tour !");
                     badge.className = "text-2xl font-display font-bold text-red-300";
                 }
                 document.getElementById("reveal-answer").textContent = q.a;
@@ -1985,6 +1996,8 @@
                 }
                 const botLocked = state.players["bot_demo"] && state.players["bot_demo"].locked;
                 demoControls.classList.toggle("hidden", !(state.isDemo && !botLocked));
+                // « Passer la question » : visible sur l'écran de l'hôte seulement
+                document.getElementById("host-skip-control").classList.toggle("hidden", state.hostId !== currentUserId);
             } else if (state.activeBuzzerId === currentUserId) {
                 sAnswering.classList.remove("hidden");
                 document.getElementById("answering-player-name").textContent = (me && me.name) || "";
@@ -2257,6 +2270,9 @@
             if (!roomState || roomState.status !== "playing" || roomState.activeBuzzerId) return;
 
             if (!isDemoMode && roomState.hostId !== currentUserId) {
+                // Son immédiat au clic (sans attendre l'aller-retour réseau) ;
+                // l'écho de l'hôte est ignoré dans playFx pour éviter le doublon.
+                if (pid === currentUserId) SFX.buzz();
                 vibratePhone([40, 30, 60]);
                 if (clientConn && clientConn.open) clientConn.send({ type: "buzz", playerId: pid });
                 if (broadcastChannel) broadcastChannel.postMessage({ type: "buzz", senderId: currentUserId, playerId: pid });
@@ -2266,6 +2282,8 @@
             const player = roomState.players[pid];
             if (!player || player.locked) return;
 
+            // Idem côté hôte : son au clic, l'écho est ignoré dans playFx.
+            if (pid === currentUserId) SFX.buzz();
             if (pid === currentUserId) vibratePhone([50, 30, 70]);
             const fx = makeFx("buzz", pid);
             playFx(fx);
@@ -2439,6 +2457,21 @@
                 if (roomState && roomState.hostId === currentUserId && roomState.activeBuzzerId) {
                     resolveAnswerDecision(roomState.activeBuzzerId, false);
                 }
+            });
+
+            document.getElementById("btn-host-skip").addEventListener("click", () => {
+                // Hôte seul : passer la question quand personne n'a buzzé/trouvé.
+                if (!roomState || roomState.status !== "playing" || roomState.activeBuzzerId) return;
+                if (roomState.hostId !== currentUserId) return;
+                const fx = makeFx("wrong");
+                playFx(fx);
+                broadcastRoomState(Object.assign({}, roomState, {
+                    activeBuzzerId: null,
+                    questionEndsAt: null,
+                    status: "reveal",
+                    revealInfo: { correct: false, reason: "skipped" }
+                }), fx);
+                scheduleNextQuestion();
             });
 
             document.getElementById("answer-form").addEventListener("submit", (e) => {
