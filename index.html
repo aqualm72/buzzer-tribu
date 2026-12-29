@@ -108,7 +108,7 @@
                 ⚡
             </div>
             <div>
-                <h1 class="font-display font-bold text-xl leading-none text-white">Buzzer <span class="text-tribu-gold">Tribu</span><span class="ml-1.5 text-[9px] font-normal tracking-wide text-white/35 align-middle">build par Seb</span></h1>
+                <h1 class="font-display font-bold text-xl leading-none text-white">Buzzer <span class="text-tribu-gold">Tribu</span><span class="ml-2 text-sm font-medium tracking-wide text-white/60 align-middle">build par Seb</span></h1>
                 <p class="text-[11px] text-purple-200/70 leading-tight">Quiz buzzer temps réel</p>
             </div>
         </div>
@@ -384,6 +384,7 @@
                             Bonne réponse : <strong id="reveal-answer" class="text-tribu-gold text-base"></strong>
                         </p>
                         <p id="reveal-explanation" class="text-xs sm:text-sm text-purple-200/80 italic"></p>
+                        <div id="reveal-scores" class="flex flex-wrap items-center justify-center gap-2 pt-1"></div>
                         <p class="text-[11px] text-purple-300/60 pt-1">Question suivante dans un instant...</p>
                     </div>
 
@@ -1348,7 +1349,7 @@
         let isDemoMode = false;
         // Marqueur de version affiché à l'écran : permet de vérifier en un coup d'œil
         // que tous les téléphones tournent bien la dernière version déployée.
-        const APP_VERSION = "v17";
+        const APP_VERSION = "v18";
         let selectedAvatar = AVATARS[0];
         let phoneOnlyMode = false;
         let timerInterval = null;
@@ -2614,6 +2615,19 @@
                 }
                 document.getElementById("reveal-answer").textContent = q.a;
                 document.getElementById("reveal-explanation").textContent = q.exp || "";
+                // Scores actuels de chaque joueur à la révélation
+                const revealScores = document.getElementById("reveal-scores");
+                const ranked = Object.values(state.players || {}).sort((a, b) => (b.score || 0) - (a.score || 0));
+                revealScores.innerHTML = ranked.map((p, i) => {
+                    const isWinner = info.correct && (info.winnerId ? p.id === info.winnerId : p.name === info.winnerName);
+                    return '<div class="flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-xs ' +
+                        (isWinner ? 'bg-tribu-teal/25 border-tribu-teal/60 font-bold text-tribu-teal' : 'bg-black/30 border-white/10 text-purple-100') + '">' +
+                        '<span>' + escapeHtml(p.avatar) + '</span>' +
+                        '<span class="font-semibold">' + escapeHtml(p.name) + '</span>' +
+                        '<span class="font-bold ' + (isWinner ? 'text-tribu-teal' : 'text-tribu-gold') + '">' + (p.score || 0) + '</span>' +
+                        (i === 0 && (p.score || 0) > 0 ? '<span>👑</span>' : '') +
+                        '</div>';
+                }).join("");
                 return;
             }
 
@@ -2724,6 +2738,11 @@
             advanceTimeout = setTimeout(() => {
                 if (!roomState || (roomState.hostId !== currentUserId && !isDemoMode)) return;
 
+                // Mémorise la question qui vient d'être posée (évite les rappels
+                // aux parties suivantes, sur l'appareil hôte).
+                const current = roomState.questions[roomState.qIndex];
+                if (current) markQuestionsAsked([current.q]);
+
                 // Fin de partie : un joueur a atteint l'objectif de points.
                 const bestScore = Math.max.apply(null, Object.values(roomState.players || {}).map(p => p.score || 0));
                 if (bestScore >= TARGET_SCORE) {
@@ -2736,15 +2755,14 @@
                 const nextIdx = roomState.qIndex + 1;
                 let questions = roomState.questions;
                 if (nextIdx >= questions.length) {
-                    // Réapprovisionnement : on ajoute un nouveau lot du même périmètre
-                    // (sans reprendre les questions déjà posées, sauf cycle complet épuisé).
+                    // Réapprovisionnement : nouveau lot du même périmètre, sans
+                    // reprendre les questions déjà posées dans cette partie ni
+                    // celles des parties précédentes (histoire locale hôte).
                     const cat = roomState.cat || "ALL";
                     let pool = cat === "ALL" ? QUESTIONS_BANK : QUESTIONS_BANK.filter(q => q.cat === cat);
                     if (pool.length < 3) pool = QUESTIONS_BANK;
                     const asked = new Set(questions.map(x => x.q));
-                    let fresh = pool.filter(q => !asked.has(q.q));
-                    if (!fresh.length) fresh = pool;
-                    questions = questions.concat(shuffle(fresh));
+                    questions = questions.concat(shuffle(freshFromHistory(pool, asked)));
                 }
                 const resetPlayers = {};
                 Object.keys(roomState.players).forEach(id => {
@@ -2886,6 +2904,43 @@
             updateConnCount(); // cache le badge 📡 de l'en-tête
         }
 
+        // -------------------------------------------------------------
+        // Questions déjà posées d'une partie sur l'autre (localStorage).
+        // L'hôte se souvient des questions réellement posées afin de ne pas
+        // reposer les mêmes à chaque nouvelle partie (cycle complet = reset).
+        // -------------------------------------------------------------
+        const RECENT_ASKED_KEY = "tribu_recent_asked";
+        function loadRecentAsked() {
+            try {
+                const v = JSON.parse(localStorage.getItem(RECENT_ASKED_KEY) || "[]");
+                return Array.isArray(v) ? v : [];
+            } catch (e) { return []; }
+        }
+        function saveRecentAsked(arr) {
+            try { localStorage.setItem(RECENT_ASKED_KEY, JSON.stringify(arr.slice(-QUESTIONS_BANK.length))); } catch (e) {}
+        }
+        function markQuestionsAsked(texts) {
+            let recent = loadRecentAsked();
+            texts.forEach(t => {
+                const i = recent.indexOf(t);
+                if (i >= 0) recent.splice(i, 1);
+                recent.push(t);
+            });
+            saveRecentAsked(recent);
+        }
+        // Écarte les questions posées lors des parties précédentes.
+        function freshFromHistory(pool, excludeSet) {
+            const recent = loadRecentAsked();
+            let fresh = pool.filter(q => !recent.includes(q.q) && !(excludeSet && excludeSet.has(q.q)));
+            if (fresh.length < QUESTIONS_BATCH) {
+                // Cycle presque complet épuisé : on repart d'une histoire vide.
+                saveRecentAsked([]);
+                fresh = pool.filter(q => !(excludeSet && excludeSet.has(q.q)));
+            }
+            if (!fresh.length) fresh = pool;
+            return fresh;
+        }
+
         function startGame() {
             if (!roomState) {
                 startDemoMode();
@@ -2898,7 +2953,8 @@
             const cat = (catEl && catEl.value) || "ALL";
             let pool = cat === "ALL" ? QUESTIONS_BANK : QUESTIONS_BANK.filter(q => q.cat === cat);
             if (pool.length < 3) pool = QUESTIONS_BANK;
-            const selected = shuffle(pool).slice(0, Math.min(QUESTIONS_BATCH, pool.length));
+            // On évite les questions posées lors des parties précédentes.
+            const selected = shuffle(freshFromHistory(pool)).slice(0, Math.min(QUESTIONS_BATCH, pool.length));
 
             const resetPlayers = {};
             Object.keys(roomState.players || {}).forEach(id => {
@@ -2986,7 +3042,7 @@
                     activeBuzzerId: null,
                     questionEndsAt: null,
                     status: "reveal",
-                    revealInfo: { correct: true, winnerName: updatedPlayers[playerId].name }
+                    revealInfo: { correct: true, winnerName: updatedPlayers[playerId].name, winnerId: playerId }
                 }), fx);
                 scheduleNextQuestion();
             } else {
