@@ -1,0 +1,17 @@
+{
+    "name": "Buzzer Tribu — Quiz Buzzer Multijoueur",
+    "short_name": "Buzzer Tribu",
+    "description": "Le quiz buzzer multijoueur : chaque joueur voit la question sur son smartphone, celui qui buzze a 10 secondes pour répondre. Partie jusqu'à 10 points !",
+    "lang": "fr",
+    "start_url": "./index.html",
+    "scope": "./",
+    "display": "standalone",
+    "orientation": "portrait",
+    "background_color": "#13072e",
+    "theme_color": "#13072e",
+    "icons": [
+        { "src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+        { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+        { "src": "icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+    ]
+}
