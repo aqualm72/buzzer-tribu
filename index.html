@@ -4,6 +4,15 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
     <title>Buzzer Tribu — Quiz Buzzer Multijoueur</title>
+    <!-- PWA : installable sur Android (Chrome) et iOS (Safari → écran d'accueil) -->
+    <link rel="manifest" href="manifest.webmanifest">
+    <meta name="theme-color" content="#13072e">
+    <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
+    <link rel="apple-touch-icon" href="icon-192.png">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="apple-mobile-web-app-title" content="Buzzer Tribu">
     <!-- Tailwind CSS -->
     <script src="https://cdn.tailwindcss.com"></script>
     <!-- Google Fonts: Fredoka (ludique et ronde) & Inter -->
@@ -171,6 +180,18 @@
                 <button id="btn-demo-mode" class="hidden w-full py-4 rounded-2xl bg-white/10 hover:bg-white/20 border border-white/15 font-display font-bold text-lg active:scale-95 transition">
                     🎮 Mode Démo (Local)
                 </button>
+            </div>
+
+            <!-- Installation de l'app (PWA) : bouton affiché uniquement quand le
+                 navigateur propose l'installation (Android/Chrome), sinon
+                 instruction manuelle pour iOS (partager → écran d'accueil). -->
+            <div id="install-box" class="hidden bg-white/5 border border-white/10 rounded-2xl p-4 text-center space-y-2">
+                <button id="btn-install" class="hidden w-full py-3.5 rounded-xl bg-gradient-to-r from-tribu-gold to-amber-400 text-tribu-bg font-display font-bold text-base shadow-lg active:scale-95 transition">
+                    📲 Installer l'application
+                </button>
+                <p id="install-hint" class="hidden text-sm text-purple-200/80">
+                    Sur iPhone : bouton <strong>Partager</strong> ⬆️ puis <strong>Sur l'écran d'accueil</strong>.
+                </p>
             </div>
 
             <!-- Rejoindre un salon existant -->
@@ -1310,7 +1331,7 @@
         let isDemoMode = false;
         // Marqueur de version affiché à l'écran : permet de vérifier en un coup d'œil
         // que tous les téléphones tournent bien la dernière version déployée.
-        const APP_VERSION = "v1.0";
+        const APP_VERSION = "v1.1";
         let selectedAvatar = AVATARS[0];
         let phoneOnlyMode = false;
         let timerInterval = null;
@@ -2507,6 +2528,51 @@
                 if (code.length === 4) joinRoom(code);
             });
             document.getElementById("btn-demo-mode").addEventListener("click", startDemoMode);
+
+            // ---- PWA : installation de l'app -----------------------------
+            // Enregistrement du service worker (cache hors connexion).
+            if ("serviceWorker" in navigator) {
+                window.addEventListener("load", () => {
+                    navigator.serviceWorker.register("sw.js").catch(() => {});
+                });
+            }
+            const installBox = document.getElementById("install-box");
+            const installBtn = document.getElementById("btn-install");
+            const installHint = document.getElementById("install-hint");
+            let deferredInstallPrompt = null;
+            // Déjà installé / affiché en standalone → plus besoin du bouton.
+            const isStandalone = window.matchMedia("(display-mode: standalone)").matches
+                || window.navigator.standalone === true;
+            window.addEventListener("beforeinstallprompt", (e) => {
+                // Chrome/Android : on intercepte l'invite et on propose un bouton.
+                e.preventDefault();
+                deferredInstallPrompt = e;
+                if (!isStandalone) {
+                    installBox.classList.remove("hidden");
+                    installBtn.classList.remove("hidden");
+                    installHint.classList.add("hidden");
+                }
+            });
+            installBtn.addEventListener("click", async () => {
+                if (!deferredInstallPrompt) return;
+                deferredInstallPrompt.prompt();
+                try { await deferredInstallPrompt.userChoice; } catch (err) {}
+                deferredInstallPrompt = null;
+                installBtn.classList.add("hidden");
+                installBox.classList.add("hidden");
+            });
+            window.addEventListener("appinstalled", () => {
+                installBox.classList.add("hidden");
+                showToast("Application installée ! 📲", "success");
+            });
+            // iOS Safari : pas d'invite automatique → on montre la consigne.
+            const isIOS = /iphone|ipad|ipod/i.test(navigator.userAgent) && !window.MSStream;
+            if (isIOS && !isStandalone) {
+                installBox.classList.remove("hidden");
+                installHint.classList.remove("hidden");
+            }
+            // --------------------------------------------------------------
+
             document.getElementById("btn-leave-room").addEventListener("click", leaveRoom);
             document.getElementById("btn-start-game").addEventListener("click", startGame);
             document.getElementById("btn-replay").addEventListener("click", startGame);
